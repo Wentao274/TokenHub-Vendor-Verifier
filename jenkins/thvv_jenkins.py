@@ -50,6 +50,12 @@ def text(params: dict, key: str) -> str:
     return "" if value is None else str(value).strip()
 
 
+def venv_path(params: dict, name: str) -> str:
+    """eval/perf 在 WORK_DIR 下分别复用固定 venv，彼此仍严格隔离。"""
+    base = text(params, "WORK_DIR")
+    return str(Path(base) / name) if base else str(ROOT / name)
+
+
 def positive_int(value: str, name: str, allow_empty: bool = False) -> int | None:
     if not value and allow_empty:
         return None
@@ -211,6 +217,81 @@ def validate_params(params: dict) -> None:
         build_perf_plan(params)
 
 
+TEST_PROCESS_MARKERS = (
+    "thvv_jenkins.py",
+    "thvv/eval/scripts/run_eval.py",
+    "thvv/eval/scripts/usage_hook.py",
+    "evalscope",
+    "thvv/quickstart.sh",
+    "thvv/perf/run.sh",
+    "perf_test_report.py",
+    "thvv/perf/scripts/",
+)
+
+
+def is_thvv_jenkins_test_process(proc_dir: Path, output_root: str) -> bool:
+    """仅匹配 output 下的 Jenkins 测试进程；其他仓库同名进程一律不匹配。"""
+    try:
+        cmdline = (proc_dir / "cmdline").read_bytes().replace(b"\x00", b" ").decode(
+            "utf-8", errors="replace"
+        )
+        if not any(marker in cmdline for marker in TEST_PROCESS_MARKERS):
+            return False
+        cwd = os.path.realpath(proc_dir / "cwd").removesuffix(" (deleted)")
+        return os.path.commonpath((cwd, output_root)) == output_root
+    except (FileNotFoundError, PermissionError, OSError, ValueError):
+        return False
+
+
+def cleanup_processes(params_path: str, proc_root: str = "/proc", wait_seconds: float = 3.0) -> int:
+    """先 TERM 后 KILL；每次发信号前重新核对 PID、cwd 和命令，避免 PID 复用误杀。"""
+    params = load_params(params_path)
+    validate_params(params)
+    output_root = os.path.realpath(Path(text(params, "WORK_DIR")) / "output")
+    root = Path(proc_root)
+    if not root.is_dir():
+        raise RuntimeError(f"进程目录不存在: {root}")
+
+    current_pid = os.getpid()
+    current_ppid = os.getppid()
+    stale = []
+    for proc_dir in root.iterdir():
+        if not proc_dir.name.isdigit():
+            continue
+        pid = int(proc_dir.name)
+        if pid in (current_pid, current_ppid):
+            continue
+        if is_thvv_jenkins_test_process(proc_dir, output_root):
+            stale.append(pid)
+
+    if not stale:
+        print("未发现 TokenHub-Vendor-Verifier Jenkins 历史测试进程")
+        return 0
+
+    for pid in stale:
+        try:
+            print(f"发送 SIGTERM 给历史测试进程 PID={pid}")
+            os.kill(pid, 15)
+        except (ProcessLookupError, PermissionError) as exc:
+            print(f"跳过 PID={pid}: {exc}")
+    if wait_seconds > 0:
+        import time
+
+        time.sleep(wait_seconds)
+
+    for pid in stale:
+        proc_dir = root / str(pid)
+        if not is_thvv_jenkins_test_process(proc_dir, output_root):
+            continue
+        try:
+            print(f"历史测试进程仍未退出，发送 SIGKILL PID={pid}")
+            os.kill(pid, 9)
+        except (ProcessLookupError, PermissionError) as exc:
+            print(f"无法强制清理 PID={pid}: {exc}")
+    print("历史测试进程清理完成；未匹配其他仓库或源仓库手动测试进程")
+    return 0
+
+
 def request_endpoint(url: str, protocol: str, api_key: str, payload: dict | None, timeout: int) -> str:
     """使用无代理 opener 请求端点，并返回响应正文；错误信息不包含密钥。"""
     import urllib.error
@@ -365,6 +446,9 @@ def native_eval_argv(params: dict, datasets: str) -> list[str]:
     ):
         if value:
             argv.extend((flag, value))
+    dataset_dir = text(params, "EVAL_DATASET_DIR")
+    if dataset_dir:
+        argv.extend(["--dataset_dir", dataset_dir])
     return argv
 
 
@@ -532,7 +616,7 @@ def is_network_error(exc: Exception) -> bool:
     return any(pattern in message for pattern in patterns)
 
 
-def ensure_preload_dependencies(datasets: list[str], proxy: str = "") -> None:
+def ensure_preload_dependencies(datasets: list[str], proxy: str = "", venv: str = ".venv-eval") -> None:
     """安装选中任务加载数据所需的额外依赖；仅安装期间使用代理。"""
     import importlib.util
 
@@ -549,7 +633,7 @@ def ensure_preload_dependencies(datasets: list[str], proxy: str = "") -> None:
     with proxy_environment(proxy):
         for import_name, package in requirements:
             print(f"[MISS] {import_name} Python 依赖，开始安装")
-            run_command(["uv", "pip", "install", "--python", ".venv-eval", package])
+            run_command(["uv", "pip", "install", "--python", venv, package])
 
 
 def validate_loaded_dataset(name: str, data, adapter) -> None:
@@ -704,7 +788,7 @@ def predownload_eval(params_path: str) -> int:
 
     datasets = selected_eval_datasets(params, run_eval)
     print("本次预下载数据集: " + ", ".join(datasets))
-    ensure_preload_dependencies(datasets, text(params, "PROXY"))
+    ensure_preload_dependencies(datasets, text(params, "PROXY"), venv_path(params, ".venv-eval"))
 
     for name in datasets:
         try:
@@ -789,6 +873,7 @@ def run_perf(params_path: str, dry_run: bool = False) -> int:
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         return 0
 
+    perf_venv = venv_path(params, ".venv-perf")
     results_dir = ROOT / "thvv" / "perf" / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
     execution_file = results_dir / "jenkins-perf-execution.json"
@@ -800,7 +885,7 @@ def run_perf(params_path: str, dry_run: bool = False) -> int:
         number = item["number"]
         before = {path.name for path in results_dir.glob(f"perf-{bucket}-p{parallel}-*")}
         run_command([
-            "uv", "run", "--python", ".venv-perf",
+            "uv", "run", "--python", perf_venv,
             "bash", "thvv/quickstart.sh", "perf", "bench",
             bucket, str(number), str(parallel),
         ])
@@ -822,7 +907,7 @@ def run_perf(params_path: str, dry_run: bool = False) -> int:
     # 邮件主附件使用原生跨档仪表盘：即使某些请求失败，也会保留所有已完成
     # 测试点的成功/失败数据，不会像自定义指标报告一样跳过零成功样本的 run。
     run_command([
-        "uv", "run", "--python", ".venv-perf",
+        "uv", "run", "--python", perf_venv,
         "python3", "thvv/perf/scripts/gen_perf_dashboard.py",
         "--results-dir", str(results_dir),
         "--title", title,
@@ -837,7 +922,7 @@ def run_perf(params_path: str, dry_run: bool = False) -> int:
     # 同步保留 README_LOCAL_NEW.md 中的词元工厂指标 HTML/XLSX；它是附加产物，
     # 零成功样本时允许跳过，不影响上面的完整原生汇总 HTML。
     custom_command = [
-        "uv", "run", "--python", ".venv-perf",
+        "uv", "run", "--python", perf_venv,
         "python3", "perf_test_report.py",
         "--results-dir", str(results_dir),
         "--filter", *run_tags,
@@ -862,12 +947,18 @@ def main() -> int:
     perf_parser = subparsers.add_parser("run-perf")
     perf_parser.add_argument("--params", required=True)
     perf_parser.add_argument("--dry-run", action="store_true")
+    cleanup_parser = subparsers.add_parser("cleanup-processes")
+    cleanup_parser.add_argument("--params", required=True)
+    cleanup_parser.add_argument("--proc-root", default="/proc")
+    cleanup_parser.add_argument("--wait-seconds", type=float, default=3.0)
     args = parser.parse_args()
 
     if args.command == "configure":
         return configure(args.params)
     if args.command == "check-connectivity":
         return check_connectivity(args.params)
+    if args.command == "cleanup-processes":
+        return cleanup_processes(args.params, args.proc_root, args.wait_seconds)
     if args.command == "predownload-eval":
         return predownload_eval(args.params)
     if args.command == "run-eval":

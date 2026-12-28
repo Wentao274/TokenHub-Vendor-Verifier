@@ -16,17 +16,18 @@
 1. 检查 Jenkins 参数和远端目录。
 2. 在远端创建本次构建独立的工作副本。
 3. 从 `thvv/configs/env.example` 重新生成 `.env`，再用 Jenkins 参数覆盖配置。
-4. 强制直连检查被测模型的 API 和最小生成请求；失败则停止后续测试。
-5. 按测试类型创建独立 uv 虚拟环境：
-   - eval：`.venv-eval`
-   - perf：`.venv-perf`
-6. 仅对 eval：在正式评测前，按 boolean 勾选项选择的数据集预下载缺失数据。
-7. 取消全部代理环境变量，在对应 uv 虚拟环境中执行测试。
-8. 将本次构建的完整结果和日志拉取到 Jenkins，并校验 HTML 的 SHA-256。
-9. 发送仅包含 HTML 报告附件的邮件。
-10. 归档 Jenkins Artifacts，删除包含配置和虚拟环境的临时工作副本，保留 `results/` 和 `logs/`。
+4. 按工作目录和命令特征清理历史 Jenkins 测试进程，不匹配其他仓库或源仓库手动测试进程。
+5. 强制直连检查被测模型的 API 和最小生成请求；失败则停止后续测试。
+6. 按测试类型准备固定 uv 虚拟环境；已存在时直接复用，不存在或不完整时才创建：
+   - eval：`WORK_DIR/.venv-eval`
+   - perf：`WORK_DIR/.venv-perf`
+7. 仅对 eval：在正式评测前，按 boolean 勾选项选择的数据集预下载缺失数据。
+8. 取消全部代理环境变量，在对应 uv 虚拟环境中执行测试。
+9. 将本次构建的完整结果和日志拉取到 Jenkins，并校验 HTML 的 SHA-256。
+10. 发送仅包含 HTML 报告附件的邮件。
+11. 归档 Jenkins Artifacts，删除临时源码工作副本，保留固定 venv、数据集缓存、`results/` 和 `logs/`。
 
-每次构建使用独立目录，支持不同构建并行执行，不共享 `.env`、虚拟环境或结果目录。
+每次构建的 `.env` 和结果目录相互独立；固定 venv 与数据集缓存按路径复用，不会在每个构建中重复创建或下载。
 
 ## 2. 前置条件
 
@@ -106,7 +107,26 @@ perf_test_report.py
 
 本地或远端仓库中的 `Jenkinsfile` 用于复制到 Jenkins Job；使用内联 `Pipeline script` 时，远端执行不依赖 Jenkins 从 SCM 拉取 Jenkinsfile，但远端必须保留 `jenkins/thvv_jenkins.py`，因为实际测试编排由该辅助脚本完成。
 
-不需要提前创建 `.env`、`.venv-eval` 或 `.venv-perf`，流水线会在每次构建的独立工作副本中创建它们。
+不需要提前创建 `.env`、`.venv-eval` 或 `.venv-perf`。首次构建会在 `WORK_DIR` 下创建固定虚拟环境，后续构建直接复用；每次构建仍会正常执行依赖安装。
+
+### 2.4 固定虚拟环境和数据集缓存
+
+以下路径由所有构建复用：
+
+```text
+WORK_DIR/.venv-eval
+WORK_DIR/.venv-perf
+WORK_DIR/cache/eval-datasets
+```
+
+行为说明：
+
+- 首次构建或解释器文件缺失时，执行 `uv venv` 创建对应环境；已存在时直接复用，不重复创建。
+- 每次构建仍执行 `uv pip install -r requirements.txt`，用于补齐或更新依赖。
+- eval 预下载和正式评测显式使用同一个 `EVAL_DATASET_DIR=WORK_DIR/cache/eval-datasets`，避免临时工作副本清理导致重复下载。
+- 源仓库已有 `thvv/eval/datasets/datasets` 或 `repos` 缓存时，只在固定缓存对应路径不存在时通过硬链接接入一次，不覆盖固定缓存，也不改写源文件。
+- 缓存命中后，原生 loader 直接读取，不重复下载；只有缺失或缓存不完整时才执行下载。
+- 临时 `RUN_REPO` 在构建结束时删除，固定 venv 和固定数据集缓存不会随之删除。
 
 ## 3. 创建和打开 Jenkins Job
 
@@ -184,6 +204,21 @@ URL 格式：
 - 任一检查失败都会跳过 venv 创建、依赖安装、数据预下载和正式测试。
 - 日志保存在 `logs/connectivity.log`，即使没有生成 HTML 报告，也会拉取并归档。
 - 邮件正文展示连通性状态和失败日志摘要，不额外附加日志文件。
+
+### 4.2 历史测试进程清理
+
+连通性预检前，流水线会清理上一次可能遗留的测试进程。清理必须同时满足两个条件：
+
+1. 进程当前工作目录位于 `WORK_DIR/output/` 下，即 TokenHub-Vendor-Verifier 的 Jenkins 构建输出目录。
+2. 命令行包含本流水线明确允许的测试入口：`jenkins/thvv_jenkins.py`、`run_eval.py`、`usage_hook.py`、`evalscope`、`thvv/quickstart.sh`、`thvv/perf/run.sh`、`perf_test_report.py` 或 `thvv/perf/scripts/`。
+
+安全保证：
+
+- 不使用 `pkill -f evalscope`、按模型名 kill 或全量 Python 进程清理。
+- 当前清理进程及其父进程会被排除。
+- 先发送 SIGTERM，等待后只对仍未退出的已匹配进程发送 SIGKILL；每次发信号前重新检查 PID、cwd 和命令，避免 PID 复用误杀。
+- 源仓库中的手动测试、cwd 不在 `WORK_DIR/output/` 下的 EvalScope 进程、其他仓库进程和不相关命令均不会清理。
+- 清理日志位于 `logs/process-cleanup.log`，清理失败会阻止后续预检和测试。
 
 ## 5. 执行 eval 效果评测
 
@@ -316,6 +351,7 @@ PROXY=http://proxy.example.com:8080
 预下载规则：
 
 - 只处理 boolean 参数明确勾选的数据集，未勾选的任务不会下载。
+- 所有构建共用 `WORK_DIR/cache/eval-datasets`；前面构建已下载的数据集会直接复用，不随临时工作副本删除。
 - 单个或多个数据集按选择顺序处理。
 - `EVAL_DATASETS_ALL=true` 按原生 `run_eval.py` 的全部任务集合展开，与正式评测一致；其中可能包含大型视频数据，请谨慎使用。
 - 通过 adapter 的 `load()` 仅加载 test/few-shot 数据，不执行 `_post_process_samples()`，不会触发 SWE/Docker 镜像构建。
@@ -338,8 +374,8 @@ PROXY=http://proxy.example.com:8080
 
 - `PROXY` 只修改当前构建进程的环境变量，不写回源仓库的 `.env` 或其他配置。
 - 每次构建使用独立 `RUN_REPO` 工作副本，源仓库文件只读复用；`.env` 在副本中解除硬链接后重新生成。
-- Python 依赖只安装到本构建的 `.venv-eval` 或 `.venv-perf`。
-- 新增/更新的数据集缓存只写入本构建工作副本，不写回源仓库；已有缓存由原生 loader 按自身恢复机制处理。
+- Python 依赖只安装到固定的 `WORK_DIR/.venv-eval` 或 `WORK_DIR/.venv-perf`，不会覆盖系统 Python。
+- 新增/更新的数据集缓存只写入固定的 `WORK_DIR/cache/eval-datasets`，不写回源仓库已有文件；已有缓存由原生 loader 按自身恢复机制处理。
 - 源仓库中客户手动执行的历史结果不会因代理或预下载而被修改，本次测试结果仍写入独立的 `build_num/results`。
 
 ### 5.6 eval 结果和原始证据
@@ -528,7 +564,7 @@ results/perf/
 - `jobSafe` 和 `jobHash` 用来避免不同 Jenkins Job 的相同构建号相互冲突。
 - `test-plan.json` 保存非敏感执行参数和 perf 测试矩阵。
 - `reports.sha256` 用于验证 HTML 在远端和 Jenkins 之间传输后内容一致。
-- 临时工作副本中的 `.env`、参数 JSON、源码和虚拟环境在收尾时删除。
+- 临时工作副本中的 `.env`、参数 JSON 和源码在收尾时删除；固定 venv 和数据集缓存保留。
 - `results/` 和 `logs/` 保留，不会被其他构建覆盖。
 
 Jenkins 侧结果先放在：

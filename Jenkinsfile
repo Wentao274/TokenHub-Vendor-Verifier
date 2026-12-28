@@ -107,6 +107,7 @@ pipeline {
                     def jobHash = JOB_NAME.hashCode().toString()
                     env.REMOTE_BUILD_DIR = "${params.WORK_DIR}/output/${params.TESTER}/${jobSafe}-${jobHash}/${BUILD_NUMBER}"
                     env.PREPARED = 'false'
+                    env.PROCESSES_CLEANED = 'false'
                     env.CONNECTIVITY_OK = 'false'
                     env.ENV_READY = 'false'
                     env.DATASETS_READY = 'false'
@@ -129,6 +130,7 @@ pipeline {
                         CLIENT: params.CLIENT,
                         EVAL_DATASETS_ALL: params.EVAL_DATASETS_ALL,
                         EVAL_DATASETS_RESOLVED: env.EVAL_DATASETS_RESOLVED,
+                        EVAL_DATASET_DIR: "${params.WORK_DIR}/cache/eval-datasets",
                         EVAL_TEMPERATURE: params.EVAL_TEMPERATURE,
                         EVAL_REPEATS: params.EVAL_REPEATS,
                         EVAL_BATCH_SIZE: params.EVAL_BATCH_SIZE,
@@ -163,6 +165,8 @@ pipeline {
                             BUILD_NUMBER: BUILD_NUMBER,
                             BUILD_URL: env.BUILD_URL ?: '',
                             TEST_TYPE: params.TEST_TYPE,
+                            WORK_DIR: params.WORK_DIR,
+                            EVAL_DATASET_DIR: "${params.WORK_DIR}/cache/eval-datasets",
                             PROXY: params.PROXY,
                             API_URL: params.API_URL,
                             API_KEY: params.API_KEY?.toString() ?: '',
@@ -209,6 +213,7 @@ chmod 600 "\${BUILD_DIR}/build-config.json"
 find "\${SOURCE_DIR}" -mindepth 1 -maxdepth 1 \
     ! -name '.git' \
     ! -name 'output' \
+    ! -name 'cache' \
     ! -name '.venv-eval' \
     ! -name '.venv-perf' \
     -exec cp -al -- {} "\${RUN_REPO}/" ';'
@@ -217,6 +222,17 @@ find "\${SOURCE_DIR}" -mindepth 1 -maxdepth 1 \
 rm -rf "\${RUN_REPO}/thvv/eval/results" "\${RUN_REPO}/thvv/perf/results"
 ln -s "\${RESULT_DIR}/eval" "\${RUN_REPO}/thvv/eval/results"
 ln -s "\${RESULT_DIR}/perf" "\${RUN_REPO}/thvv/perf/results"
+
+# eval 数据集使用固定缓存目录，临时 RUN_REPO 清理后仍可复用。
+# 源仓库已有缓存只硬链接接入一次，不覆盖固定缓存，也不改写源文件。
+EVAL_DATASET_CACHE='${params.WORK_DIR}/cache/eval-datasets'
+mkdir -p "\${EVAL_DATASET_CACHE}"
+if [ ! -e "\${EVAL_DATASET_CACHE}/datasets" ] && [ -d "\${SOURCE_DIR}/thvv/eval/datasets/datasets" ]; then
+    cp -al "\${SOURCE_DIR}/thvv/eval/datasets/datasets" "\${EVAL_DATASET_CACHE}/"
+fi
+if [ ! -e "\${EVAL_DATASET_CACHE}/repos" ] && [ -d "\${SOURCE_DIR}/thvv/eval/datasets/repos" ]; then
+    cp -al "\${SOURCE_DIR}/thvv/eval/datasets/repos" "\${EVAL_DATASET_CACHE}/"
+fi
 cd "\${RUN_REPO}"
 python3 jenkins/thvv_jenkins.py configure --params "\${BUILD_DIR}/build-config.json"
 ENDSSH
@@ -228,9 +244,37 @@ ENDSSH
             }
         }
 
-        stage('被测模型连通性预检') {
+        stage('清理历史测试进程') {
             when {
                 expression { env.PREPARED == 'true' }
+            }
+            steps {
+                catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                    sshagent(credentials: ["${SSH_CREDENTIALS}"]) {
+                        sh """
+ssh -o StrictHostKeyChecking=accept-new ${REMOTE_USER}@${REMOTE_HOST} << 'ENDSSH'
+set -o pipefail
+cd '${env.REMOTE_BUILD_DIR}/repo'
+python3 jenkins/thvv_jenkins.py cleanup-processes \
+    --params '${env.REMOTE_BUILD_DIR}/build-config.json' \
+    2>&1 | tee '${env.REMOTE_BUILD_DIR}/logs/process-cleanup.log'
+exit \${PIPESTATUS[0]}
+ENDSSH
+"""
+                    }
+                    script {
+                        env.PROCESSES_CLEANED = 'true'
+                    }
+                }
+            }
+        }
+
+        stage('被测模型连通性预检') {
+            when {
+                allOf {
+                    expression { env.PREPARED == 'true' }
+                    expression { env.PROCESSES_CLEANED == 'true' }
+                }
             }
             steps {
                 catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
@@ -255,7 +299,7 @@ ENDSSH
             }
         }
 
-        stage('创建独立uv虚拟环境') {
+        stage('准备共享uv虚拟环境') {
             when {
                 allOf {
                     expression { env.PREPARED == 'true' }
@@ -287,21 +331,25 @@ set_proxy() {
 trap clear_proxy EXIT
 set_proxy
 if [ '${params.TEST_TYPE}' = 'eval' ]; then
-    uv venv --seed -p 3.10 .venv-eval
-    uv pip install --python .venv-eval -r thvv/eval/requirements.txt
+    VENV_PATH='${params.WORK_DIR}/.venv-eval'
+    REQUIREMENTS_FILE='thvv/eval/requirements.txt'
 else
-    uv venv --seed -p 3.10 .venv-perf
-    uv pip install --python .venv-perf -r thvv/perf/requirements.txt
+    VENV_PATH='${params.WORK_DIR}/.venv-perf'
+    REQUIREMENTS_FILE='thvv/perf/requirements.txt'
 fi
+
+if [ ! -x "\${VENV_PATH}/bin/python3" ]; then
+    echo "固定虚拟环境不存在或不完整，开始创建: \${VENV_PATH}"
+    rm -rf "\${VENV_PATH}"
+    uv venv --seed -p 3.10 "\${VENV_PATH}"
+else
+    echo "复用固定虚拟环境: \${VENV_PATH}"
+fi
+uv pip install --python "\${VENV_PATH}" -r "\${REQUIREMENTS_FILE}"
 clear_proxy
 trap - EXIT
-if [ '${params.TEST_TYPE}' = 'eval' ]; then
-    uv run --python .venv-eval python -c 'import sys; print("eval Python:", sys.executable)'
-    uv run --python .venv-eval evalscope --version
-else
-    uv run --python .venv-perf python -c 'import sys; print("perf Python:", sys.executable)'
-    uv run --python .venv-perf evalscope --version
-fi
+uv run --python "\${VENV_PATH}" python -c 'import sys; print("uv Python:", sys.executable)'
+uv run --python "\${VENV_PATH}" evalscope --version
 ENDSSH
 """
                     }
@@ -333,7 +381,7 @@ trap clear_proxy EXIT
 clear_proxy
 echo "数据集加载优先直连；仅外部网络直连失败时由辅助脚本按需使用代理"
 set +e
-uv run --python .venv-eval python jenkins/thvv_jenkins.py predownload-eval \
+uv run --python '${params.WORK_DIR}/.venv-eval' python jenkins/thvv_jenkins.py predownload-eval \
     --params '${env.REMOTE_BUILD_DIR}/build-config.json' \
     2>&1 | tee '${env.REMOTE_BUILD_DIR}/logs/predownload-eval.log'
 STATUS=\${PIPESTATUS[0]}
@@ -370,7 +418,7 @@ export no_proxy='*' NO_PROXY='*'
 set -a
 source thvv/configs/.env
 set +a
-uv run --python .venv-eval python jenkins/thvv_jenkins.py run-eval \
+uv run --python '${params.WORK_DIR}/.venv-eval' python jenkins/thvv_jenkins.py run-eval \
     --params '${env.REMOTE_BUILD_DIR}/build-config.json' \
     2>&1 | tee '${env.REMOTE_BUILD_DIR}/logs/eval.log'
 exit \${PIPESTATUS[0]}
@@ -583,7 +631,7 @@ ENDSSH
                 if (env.REMOTE_BUILD_DIR && env.BUILD_DIR_OWNED == 'true') {
                     sshagent(credentials: ["${SSH_CREDENTIALS}"]) {
                         catchError(buildResult: 'SUCCESS', stageResult: 'SUCCESS') {
-                            // 删除包含密钥的参数文件、独立源码副本和 venv；results/logs 永久保留且互不影响。
+                            // 删除参数文件和独立源码副本；固定 venv、eval 数据缓存及 results/logs 保留。
                             sh "ssh -o StrictHostKeyChecking=accept-new ${REMOTE_USER}@${REMOTE_HOST} \"rm -rf '${env.REMOTE_BUILD_DIR}/repo'; rm -f '${env.REMOTE_BUILD_DIR}/build-config.json'\""
                         }
                     }
