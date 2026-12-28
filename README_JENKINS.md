@@ -1,0 +1,507 @@
+# THVV Jenkins 触发操作手册
+
+本文说明如何通过 Jenkins 执行 TokenHub Vendor Verifier（THVV）的效果评测（eval）和性能压测（perf），以及如何获取测试报告和客户原始证据。
+
+实现文件：
+
+- `Jenkinsfile`：Jenkins 参数、构建编排、结果归档和邮件通知。
+- `jenkins/thvv_jenkins.py`：`.env` 生成、eval 原始产物保留、perf 测试矩阵和汇总报告。
+
+无需手工修改 THVV 原生测试文件。
+
+## 1. 工作流程
+
+每次构建按以下顺序执行：
+
+1. 检查 Jenkins 参数和远端目录。
+2. 在远端创建本次构建独立的工作副本。
+3. 从 `thvv/configs/env.example` 重新生成 `.env`，再用 Jenkins 参数覆盖配置。
+4. 按测试类型创建独立 uv 虚拟环境：
+   - eval：`.venv-eval`
+   - perf：`.venv-perf`
+5. 在对应 uv 虚拟环境中执行测试。
+6. 将本次构建的完整结果和日志拉取到 Jenkins，并校验 HTML 的 SHA-256。
+7. 发送仅包含 HTML 报告附件的邮件。
+8. 归档 Jenkins Artifacts，删除包含配置和虚拟环境的临时工作副本，保留 `results/` 和 `logs/`。
+
+每次构建使用独立目录，支持不同构建并行执行，不共享 `.env`、虚拟环境或结果目录。
+
+## 2. 前置条件
+
+### 2.1 Jenkins 侧
+
+需要以下 Jenkins 能力或插件：
+
+- Pipeline
+- SSH Agent Plugin
+- Email Extension Plugin（`emailext`）
+- Pipeline Utility Steps（`readJSON` / `writeJSON`）
+- Workspace Cleanup Plugin（`cleanWs`）
+- 已配置 SMTP 邮件服务
+- Jenkins agent 可执行 `ssh`、`scp`、`chmod`、`find`、`sort`、`xargs` 和 `sha256sum`
+
+Jenkinsfile 默认配置位于文件顶部，部署时应按实际环境修改：
+
+```groovy
+agent {
+    label 'slave-2'
+}
+
+environment {
+    SSH_CREDENTIALS = 'HOST_SSH_KEY'
+    REMOTE_HOST = '10.201.132.50'
+    REMOTE_USER = 'root'
+}
+```
+
+说明：
+
+- `slave-2`：执行 SSH/SCP、结果归档和邮件发送的 Jenkins agent。
+- `HOST_SSH_KEY`：Jenkins Credentials 中 SSH 私钥的 ID。
+- `REMOTE_HOST` / `REMOTE_USER`：实际运行 THVV 测试的远端 Linux 主机和用户。
+- SSH 使用 `StrictHostKeyChecking=accept-new`。生产环境建议预先配置并校验远端 `known_hosts`。
+
+### 2.2 远端测试主机
+
+远端主机需要：
+
+- Linux 和 Bash
+- Python 3
+- uv；虚拟环境统一使用 Python 3.10，uv 可按需下载
+- 支持硬链接的 `cp -al`
+- 可访问依赖下载源、模型 API、tokenizer 和 eval 数据集下载源
+- 已准备 THVV 源仓库
+- perf 数据集已经通过 Git LFS 拉取
+
+检查命令：
+
+```bash
+cd <WORK_DIR>
+uv --version
+python3 --version
+git lfs version
+```
+
+如 perf 数据文件仍是 Git LFS 指针或尚未拉取，在源仓库手工执行一次：
+
+```bash
+cd <WORK_DIR>
+git lfs install
+git lfs pull --include="thvv/perf/datasets_clean/**"
+```
+
+Jenkins 会复用这些只读数据集，不会为每次构建复制数 GB 的数据内容。
+
+### 2.3 源仓库要求
+
+`WORK_DIR` 必须指向包含以下内容的 THVV 源仓库：
+
+```text
+jenkins/thvv_jenkins.py
+thvv/
+perf_test_report.py
+```
+
+本地或远端仓库中的 `Jenkinsfile` 用于复制到 Jenkins Job；使用内联 `Pipeline script` 时，远端执行不依赖 Jenkins 从 SCM 拉取 Jenkinsfile，但远端必须保留 `jenkins/thvv_jenkins.py`，因为实际测试编排由该辅助脚本完成。
+
+不需要提前创建 `.env`、`.venv-eval` 或 `.venv-perf`，流水线会在每次构建的独立工作副本中创建它们。
+
+## 3. 创建和打开 Jenkins Job
+
+本流程使用 Jenkins Job 页面中的 **Pipeline script**，不使用 `Pipeline script from SCM`：
+
+1. 新建 Pipeline Job。
+2. 打开仓库根目录的 `Jenkinsfile`，复制完整内容。
+3. 在 Job 的 `Pipeline` 区域，将 `Definition` 设置为 `Pipeline script`。
+4. 将完整 Jenkinsfile 内容粘贴到脚本编辑框。
+5. 在粘贴后的脚本中检查并按环境修改：
+   - `agent.label`
+   - `SSH_CREDENTIALS`
+   - `REMOTE_HOST`
+   - `REMOTE_USER`
+   - 默认 `WORK_DIR`
+   - 默认 `RECIPIENTS`
+6. 保存 Job，打开 `Build with Parameters`。
+7. 填写参数后点击 `Build`。
+
+使用内联脚本时需注意：
+
+- Jenkins 执行的是 Job 中保存的脚本副本。仓库中的 `Jenkinsfile` 后续如有修改，必须重新复制并更新 Job 中的脚本，Jenkins 不会自动同步。
+- `jenkins/thvv_jenkins.py` 没有嵌入内联 Jenkinsfile，仍需随 THVV 源仓库部署到远端 `WORK_DIR`。
+- `parameters` 块定义在脚本中。若 Job 初次创建后尚未显示预期参数，先让 Jenkins 加载脚本并核对参数定义。
+- 首次构建也可能按脚本默认值发起真实测试，不是无成本的初始化。建议首次粘贴时将 `TEST_TYPE` 的 choices 顺序调整为 `['perf', 'eval']`，同时将 `PERF_BUCKETS`、`PERF_CONCURRENCY`、`PERF_REQUESTS` 的默认值分别设为 `1k`、`1`、`20`，用小规模配置完成验证；之后可在构建页面正常选择 eval 或 perf。
+
+## 4. 通用参数
+
+无论选择 eval 还是 perf，都先检查以下参数。
+
+| 参数 | 必填 | 默认值/示例 | 说明 |
+|---|---|---|---|
+| `TEST_TYPE` | 是 | `eval` | 测试类型：`eval` 或 `perf` |
+| `TESTER` | 是 | `liwt` | 测试人员，用于输出目录隔离；仅支持字母、数字、点、下划线和短横线 |
+| `DESCRIPTION` | 否 | 空 | 模型服务描述，仅用于邮件展示 |
+| `API_URL` | 是 | `https://example.com/v1/chat/completions` | 被测模型完整请求路径 |
+| `API_KEY` | 是 | `sk-xxx` | 被测模型密钥；无认证服务填写 `EMPTY`，不能完全留空 |
+| `MODEL_NAME` | 是 | `glm-5.3` | 请求体中的被测模型名称 |
+| `PROTOCOL` | 是 | `openai` | eval 当前仅支持 `openai`；perf 支持 `openai` 和 `anthropic` |
+| `TOKENIZER` | 否 | 空 | perf 使用的 ModelScope tokenizer 仓库名；留空按模型名自动推断 |
+| `TEMPERATURE` | 否 | 空 | 写入 `.env` 的 perf 温度；留空按模型名自适应 |
+| `CLIENT` | 否 | 空 | 供应商/客户端名称，用于 perf 报告署名 |
+| `PROVIDER` | 否 | `unknown` | 供应商名，用于 eval 结果目录命名 |
+| `RECIPIENTS` | 是 | `liwt@zetyun.com` | 邮件接收者，多个地址用逗号分隔 |
+| `WORK_DIR` | 是 | Jenkinsfile 中的路径 | 远端 THVV 源仓库绝对路径，不能包含空格或 `..` |
+
+URL 格式：
+
+- OpenAI：`https://<host>/v1/chat/completions`
+- Anthropic perf：`https://<host>/v1/messages`
+- Judge：`JUDGE_BASE_URL` 填 OpenAI 兼容 base URL，例如 `https://<host>/v1`，不追加 `/chat/completions`
+
+路径安全约束：
+
+- `TESTER`、`PROVIDER` 仅支持字母、数字、点、下划线和短横线。
+- `MODEL_NAME` 可以使用 `/` 分隔安全的模型路径段，例如 `org/model-a`，但每段仍只能包含上述字符。
+- 不允许绝对模型路径、反斜杠或 `..` 路径穿越。
+
+## 5. 执行 eval 效果评测
+
+### 5.1 eval 参数
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `EVAL_DATASETS` | `mmlu_pro,gpqa_diamond,longbench_v2` | 单个、逗号/空格分隔的多个数据集，或 `all` |
+| `EVAL_TEMPERATURE` | `1.0` | eval 采样温度，范围 0.0～2.0；留空使用框架默认值 |
+| `EVAL_REPEATS` | 空 | 所有选中数据集统一使用的 repeats；留空使用各数据集默认值 |
+| `EVAL_BATCH_SIZE` | 空 | 所有选中数据集统一使用的 batch size；留空使用各数据集默认值 |
+| `JUDGE_MODEL` | `deepseek-v4-pro` | 裁判模型名称 |
+| `JUDGE_BASE_URL` | `https://api.deepseek.com/v1` | 裁判模型 OpenAI 兼容 base URL |
+| `JUDGE_API_KEY` | 空 | 裁判模型密钥；`hle`、`simple_qa`、`all` 必填 |
+
+`TEMPERATURE` 和 `EVAL_TEMPERATURE` 不要混淆：
+
+- `TEMPERATURE`：写入 `.env`，供 perf 使用。
+- `EVAL_TEMPERATURE`：传给 eval 的 `--temperature`。
+
+`EVAL_REPEATS` 和 `EVAL_BATCH_SIZE` 一旦填写，会覆盖所有选中数据集的各自默认值。
+
+### 5.2 单数据集示例
+
+```text
+TEST_TYPE=eval
+EVAL_DATASETS=mmlu_pro
+EVAL_TEMPERATURE=1.0
+EVAL_REPEATS=1
+EVAL_BATCH_SIZE=10
+```
+
+不需要 Judge 时，Judge 参数不会参与该数据集的评分。
+
+### 5.3 多数据集示例
+
+```text
+TEST_TYPE=eval
+EVAL_DATASETS=mmlu_pro,gpqa_diamond,longbench_v2
+EVAL_TEMPERATURE=1.0
+EVAL_REPEATS=
+EVAL_BATCH_SIZE=
+```
+
+此配置会按顺序执行三个数据集，并分别使用框架为各数据集定义的 repeats 和 batch size 默认值。
+
+如果希望所有数据集只跑一轮并统一并发：
+
+```text
+EVAL_REPEATS=1
+EVAL_BATCH_SIZE=10
+```
+
+### 5.4 使用 Judge 的示例
+
+```text
+TEST_TYPE=eval
+EVAL_DATASETS=hle,simple_qa
+JUDGE_MODEL=deepseek-v4-pro
+JUDGE_BASE_URL=https://example.com/v1
+JUDGE_API_KEY=sk-judge-xxx
+```
+
+`EVAL_DATASETS=all` 包含需要 Judge 的数据集，因此也必须完整配置 Judge 的模型名、URL 和 Key。
+
+### 5.5 eval 结果和原始证据
+
+结果位于本次构建的 `results/eval/` 下，典型结构为：
+
+```text
+results/eval/<provider>-<model>-<timestamp>/
+├── all_eval_summary.json
+├── eval_results.tar.gz
+└── <dataset>/
+    ├── <dataset>.html
+    ├── eval_summary.json
+    ├── per_sample_details.csv
+    ├── usage_ledger.jsonl
+    ├── predictions/
+    ├── reviews/
+    ├── reports/
+    ├── configs/
+    └── logs/
+```
+
+模型名包含 `/` 时，目录层级可能相应增加。
+
+作为客户原始证据，以下文件不会由 Jenkins 包装入口清理：
+
+- `predictions/`：模型原始预测和响应。
+- `reviews/`：逐题评分、Judge 评判和相关元数据。
+- `reports/`：EvalScope 原生 JSON/HTML 报告。
+- `configs/`、`logs/`、`usage_ledger.jsonl` 和其他结果文件。
+
+`per_sample_details.csv` 是派生摘要，不能替代上述原始证据；其中的长请求和响应可能被截断。
+
+## 6. 执行 perf 性能压测
+
+### 6.1 perf 参数
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `PERF_BUCKETS` | `32k,128k,512k` | 上下文档位，支持逗号或空格分隔 |
+| `PERF_CONCURRENCY` | `1` | 所有档位通用的并发数列表 |
+| `PERF_BUCKET_CONCURRENCY` | 空 | 按档位覆盖通用并发列表的 JSON 对象 |
+| `PERF_REQUESTS` | `20` | 每个“上下文档位 × 并发点”的请求数 |
+
+可选上下文档位：
+
+```text
+1k 9k 16k 32k 64k 128k 200k 512k 1m
+```
+
+`PERF_BUCKET_CONCURRENCY` 的命中档位会**替换**通用并发列表，未命中的档位仍使用 `PERF_CONCURRENCY`。例如：
+
+```json
+{
+  "32k": [64, 128],
+  "128k": [8, 16],
+  "512k": "4,8"
+}
+```
+
+`PERF_REQUESTS` 留空时，按并发数使用框架默认请求数：
+
+| 并发数 | 1 | 4 | 8 | 16 | 32 | 64 | 128 | 其他 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 请求数 | 20 | 40 | 60 | 80 | 120 | 200 | 400 | 100 |
+
+### 6.2 小规模冒烟示例
+
+```text
+TEST_TYPE=perf
+PERF_BUCKETS=1k
+PERF_CONCURRENCY=1
+PERF_BUCKET_CONCURRENCY=
+PERF_REQUESTS=20
+```
+
+实际执行一个测试点：`1k × 并发1 × 20请求`。
+
+### 6.3 通用并发列表示例
+
+```text
+TEST_TYPE=perf
+PERF_BUCKETS=16k,32k
+PERF_CONCURRENCY=1,8,32
+PERF_BUCKET_CONCURRENCY=
+PERF_REQUESTS=
+```
+
+实际执行 6 个测试点：
+
+- `16k`：并发 1、8、32
+- `32k`：并发 1、8、32
+
+### 6.4 三档位独立并发示例
+
+```text
+TEST_TYPE=perf
+PERF_BUCKETS=32k,128k,512k
+PERF_CONCURRENCY=1
+PERF_BUCKET_CONCURRENCY={"32k":[128],"128k":[16],"512k":[8]}
+PERF_REQUESTS=
+```
+
+实际执行：
+
+- `32k × 128并发 × 400请求`
+- `128k × 16并发 × 80请求`
+- `512k × 8并发 × 60请求`
+
+如果 `PERF_REQUESTS=20`，则上述每个测试点都使用 20 请求。
+
+### 6.5 perf 结果和原始证据
+
+典型结果结构：
+
+```text
+results/perf/
+├── perf-<bucket>-p<P>-<timestamp>/
+│   ├── run.log
+│   ├── 性能测试报告.html
+│   ├── 性能测试报告.xlsx
+│   └── <model>/parallel_<P>_number_<N>/
+│       ├── benchmark_args.json
+│       ├── benchmark_summary.json
+│       └── benchmark_data.db
+├── _group_jenkins/
+│   ├── 性能测试报告.html
+│   └── tokenhub/
+│       ├── 性能测试报告.html
+│       └── 性能测试报告.xlsx
+└── jenkins-perf-execution.json
+```
+
+客户原始证据包括：
+
+- `benchmark_args.json`：实际测试参数。
+- `benchmark_summary.json`：测试点汇总。
+- `benchmark_data.db`：逐请求原始性能记录。
+- `run.log`：原始执行日志。
+- 单测试点及跨档位 HTML 报告。
+
+每个测试点结束后，流水线会核对参数、summary，并实际读取 SQLite 的 `result` 表检查请求记录数，避免异常测试点被静默遗漏或生成不完整的汇总报告。
+
+邮件使用 `_group_jenkins/性能测试报告.html`，即所有上下文档位和并发点的完整原生汇总报告，不使用单档位报告。`tokenhub/` 下的附加指标报告仍保留在 Artifacts 中。
+
+## 7. 构建输出位置
+
+远端输出目录：
+
+```text
+<WORK_DIR>/output/<TESTER>/<jobSafe>-<jobHash>/<BUILD_NUMBER>/
+├── results/
+│   ├── test-plan.json
+│   ├── eval/ 或 perf/
+├── logs/
+└── reports.sha256
+```
+
+其中：
+
+- `jobSafe` 和 `jobHash` 用来避免不同 Jenkins Job 的相同构建号相互冲突。
+- `test-plan.json` 保存非敏感执行参数和 perf 测试矩阵。
+- `reports.sha256` 用于验证 HTML 在远端和 Jenkins 之间传输后内容一致。
+- 临时工作副本中的 `.env`、参数 JSON、源码和虚拟环境在收尾时删除。
+- `results/` 和 `logs/` 保留，不会被其他构建覆盖。
+
+Jenkins 侧结果先放在：
+
+```text
+builds/<BUILD_NUMBER>/
+```
+
+随后归档到该构建的 **Artifacts**。工作区清理不会影响已经归档的 Artifacts。
+
+## 8. 邮件报告和原始证据的区别
+
+邮件只发送 HTML 测试报告：
+
+| 测试类型 | 邮件附件 |
+|---|---|
+| eval | 结果目录中各数据集的 HTML 报告；存在原生 HTML 时也保留并发送 |
+| perf | `_group_jenkins/性能测试报告.html`，即跨档位完整汇总报告 |
+
+邮件不会发送：
+
+- `predictions/`、`reviews/`
+- `benchmark_data.db`
+- JSON、JSONL、CSV、XLSX
+- 测试日志
+- `eval_results.tar.gz`
+
+完整原始证据只通过远端 `results/` 和 Jenkins Artifacts 获取。这样可以控制邮件体积，同时保留客户审计所需数据。
+
+完整原始产物可能包含敏感请求、模型响应或配置内容，应限制 Jenkins Job、Artifacts 和远端输出目录的访问权限。
+
+## 9. 查看结果的标准操作
+
+1. 打开 Jenkins 构建页面。
+2. 查看 `Console Output`，确认测试和报告生成阶段成功。
+3. 打开 `Artifacts`，下载本次构建的完整原始证据。
+4. 查收邮件，获取 HTML 报告。
+5. 如需复核报告未被修改，使用构建中的 `reports.sha256` 校验文件。
+
+建议提交给客户时：
+
+- HTML 报告可直接使用邮件附件或 Artifacts 中的同名文件。
+- 原始证据从 Artifacts 获取，不要只提交 `per_sample_details.csv` 或汇总 JSON。
+
+## 10. 常见问题
+
+### 10.1 提示 `API_KEY 不能为空`
+
+填写真实密钥；如果服务不需要认证，填写 `EMPTY`，不要留空。
+
+### 10.2 提示 eval 不支持 anthropic
+
+当前原生 eval 编排仅支持 `PROTOCOL=openai`。`anthropic` 只用于 perf。
+
+### 10.3 `hle`、`simple_qa` 或 `all` 预检查失败
+
+确认以下三项均已填写：
+
+```text
+JUDGE_MODEL
+JUDGE_BASE_URL
+JUDGE_API_KEY
+```
+
+### 10.4 tokenizer 下载失败或返回 404
+
+`TOKENIZER` 必须是 ModelScope 上存在的仓库名，不一定是 Hugging Face 名称。可以：
+
+- 改为正确的 ModelScope tokenizer 仓库名；或
+- 留空，让 perf 根据 `MODEL_NAME` 自动推断。
+
+同时检查远端网络、代理和 ModelScope 访问情况。
+
+### 10.5 提示 perf 数据集不存在
+
+在远端源仓库执行 Git LFS 拉取，并确认文件不是 LFS 指针：
+
+```bash
+cd <WORK_DIR>
+git lfs pull --include="thvv/perf/datasets_clean/**"
+ls -lh thvv/perf/datasets_clean/
+```
+
+### 10.6 uv 或依赖安装失败
+
+检查远端 uv、Python 3.10 下载能力和依赖源网络。不要改为系统 Python 执行测试；eval 和 perf 必须继续使用各自 uv 虚拟环境。
+
+### 10.7 提示构建目录已存在
+
+流水线会拒绝覆盖已有目录，且不会清理不是由当前构建创建的目录。检查是否重复使用了同一 Job 和构建号，或者是否存在异常的人工目录。不要删除其他正在运行构建的目录。
+
+### 10.8 perf 提示 DB 不可读或请求记录数不一致
+
+说明该测试点未完整结束或结果损坏。查看对应 `run.log` 和原始 DB。流水线会将其视为失败，避免生成缺少测试点的“完整”报告。
+
+### 10.9 构建完成但未收到邮件
+
+依次检查：
+
+1. `RECIPIENTS` 是否正确。
+2. Jenkins SMTP 和 Email Extension 配置。
+3. 控制台中的邮件阶段错误。
+4. HTML 是否实际生成。
+
+邮件发送失败不会删除已经生成的原始结果，仍可从 Artifacts 获取。
+
+### 10.10 Artifacts 体积较大
+
+这是保留完整客户原始证据的预期结果，尤其是 eval 的 `predictions/` 和 `reviews/`。可根据合规要求配置 Jenkins 构建保留策略和远端磁盘配额，但不要在测试收尾时重新删除这些证据目录。
+
+## 11. 推荐首次验证顺序
+
+1. 使用 `perf`、`1k`、并发 `1`、请求 `20` 做冒烟构建。
+2. 检查 `.env` 覆盖、uv 环境、原始 DB、汇总 HTML、Artifacts 和邮件是否正常。
+3. 使用单个 eval 数据集验证 eval 流程；如需 Judge，先验证 Judge 连通性。
+4. 确认输出隔离和邮件接收无误后，再执行完整多数据集或多档位测试。
