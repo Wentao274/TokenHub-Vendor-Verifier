@@ -146,8 +146,6 @@ perf_test_report.py
 | `PROTOCOL` | 是 | `openai` | eval 当前仅支持 `openai`；perf 支持 `openai` 和 `anthropic` |
 | `TOKENIZER` | 否 | 空 | perf 使用的 ModelScope tokenizer 仓库名；留空按模型名自动推断 |
 | `TEMPERATURE` | 否 | 空 | 写入 `.env` 的 perf 温度；留空按模型名自适应 |
-| `CLIENT` | 否 | 空 | 供应商/客户端名称，用于 perf 报告署名 |
-| `PROVIDER` | 否 | `unknown` | 供应商名，用于 eval 结果目录命名 |
 | `RECIPIENTS` | 是 | `liwt@zetyun.com` | 邮件接收者，多个地址用逗号分隔 |
 | `WORK_DIR` | 是 | Jenkinsfile 中的路径 | 远端 THVV 源仓库绝对路径，不能包含空格或 `..` |
 
@@ -169,6 +167,7 @@ URL 格式：
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
+| `PROVIDER` | `unknown` | 供应商名，用于 eval 结果目录命名 |
 | `EVAL_DATASETS` | `mmlu_pro,gpqa_diamond,longbench_v2` | 单个、逗号/空格分隔的多个数据集，或 `all` |
 | `EVAL_TEMPERATURE` | `1.0` | eval 采样温度，范围 0.0～2.0；留空使用框架默认值 |
 | `EVAL_REPEATS` | 空 | 所有选中数据集统一使用的 repeats；留空使用各数据集默认值 |
@@ -176,6 +175,8 @@ URL 格式：
 | `JUDGE_MODEL` | `deepseek-v4-pro` | 裁判模型名称 |
 | `JUDGE_BASE_URL` | `https://api.deepseek.com/v1` | 裁判模型 OpenAI 兼容 base URL |
 | `JUDGE_API_KEY` | 空 | 裁判模型密钥；`hle`、`simple_qa`、`all` 必填 |
+| `JUDGE_TEMPERATURE` | 空 | 裁判模型采样温度，范围 0.0～2.0；留空使用框架默认值 |
+| `JUDGE_MAX_TOKENS` | 空 | 裁判模型最大输出 token 数，正整数；留空使用框架默认值 |
 
 `TEMPERATURE` 和 `EVAL_TEMPERATURE` 不要混淆：
 
@@ -184,10 +185,13 @@ URL 格式：
 
 `EVAL_REPEATS` 和 `EVAL_BATCH_SIZE` 一旦填写，会覆盖所有选中数据集的各自默认值。
 
+`JUDGE_TEMPERATURE` 和 `JUDGE_MAX_TOKENS` 会写入本次构建的 `.env`，并由 Jenkins 辅助入口注入 `judge_model_args.generation_config.temperature` 和 `max_tokens`，用于实际的 `hle` / `simple_qa` Judge 请求；留空则不覆盖框架默认配置。
+
 ### 5.2 单数据集示例
 
 ```text
 TEST_TYPE=eval
+PROVIDER=zhipu
 EVAL_DATASETS=mmlu_pro
 EVAL_TEMPERATURE=1.0
 EVAL_REPEATS=1
@@ -223,6 +227,8 @@ EVAL_DATASETS=hle,simple_qa
 JUDGE_MODEL=deepseek-v4-pro
 JUDGE_BASE_URL=https://example.com/v1
 JUDGE_API_KEY=sk-judge-xxx
+JUDGE_TEMPERATURE=0.0
+JUDGE_MAX_TOKENS=4096
 ```
 
 `EVAL_DATASETS=all` 包含需要 Judge 的数据集，因此也必须完整配置 Judge 的模型名、URL 和 Key。
@@ -264,6 +270,7 @@ results/eval/<provider>-<model>-<timestamp>/
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
+| `CLIENT` | 空 | 供应商/客户端名称，用于 perf 报告署名 |
 | `PERF_BUCKETS` | `32k,128k,512k` | 上下文档位，支持逗号或空格分隔 |
 | `PERF_CONCURRENCY` | `1` | 所有档位通用的并发数列表 |
 | `PERF_BUCKET_CONCURRENCY` | 空 | 按档位覆盖通用并发列表的 JSON 对象 |
@@ -295,6 +302,7 @@ results/eval/<provider>-<model>-<timestamp>/
 
 ```text
 TEST_TYPE=perf
+CLIENT=vendor-a
 PERF_BUCKETS=1k
 PERF_CONCURRENCY=1
 PERF_BUCKET_CONCURRENCY=
@@ -498,6 +506,29 @@ ls -lh thvv/perf/datasets_clean/
 ### 10.10 Artifacts 体积较大
 
 这是保留完整客户原始证据的预期结果，尤其是 eval 的 `predictions/` 和 `reviews/`。可根据合规要求配置 Jenkins 构建保留策略和远端磁盘配额，但不要在测试收尾时重新删除这些证据目录。
+
+### 10.11 Kimi Judge 提示 `invalid temperature: only 1 is allowed`
+
+原生 `run_eval.py` 只组装 Judge 的 `model_id`、`api_key` 和 `api_url`，没有读取 `JUDGE_TEMPERATURE` 时，EvalScope 会回退到 `temperature=0.0`。Kimi-K3.1 在 thinking 模式下只允许温度为 1，因此会在 `simple_qa` 等 Judge 评测中返回 HTTP 400。
+
+解决方法：
+
+1. 确认 Jenkins Job 中的内联 `Jenkinsfile` 已更新到包含 `JUDGE_TEMPERATURE` 的版本。
+2. 确认远端 `jenkins/thvv_jenkins.py` 已同步到包含 Judge 参数注入的版本。
+3. 在本次构建参数中设置 `JUDGE_TEMPERATURE=1.0`，不要只手工修改源仓库的 `.env`。
+4. 发起一个新构建，不要复用旧构建的控制台或结果判断配置是否生效。
+5. 在 `logs/eval.log` 中确认 `--judge-model-args` 包含：
+
+```json
+{
+  "model_id": "kimi-k3.1",
+  "generation_config": {
+    "temperature": 1.0
+  }
+}
+```
+
+Jenkins 辅助入口会将参数注入 `judge_model_args.generation_config`，无需修改原生 `run_eval.py`。
 
 ## 11. 推荐首次验证顺序
 

@@ -28,6 +28,8 @@ ENV_KEYS = (
     "JUDGE_API_KEY",
     "JUDGE_BASE_URL",
     "JUDGE_MODEL",
+    "JUDGE_TEMPERATURE",
+    "JUDGE_MAX_TOKENS",
 )
 SECRET_KEYS = {"API_KEY", "JUDGE_API_KEY"}
 PERF_BUCKETS = ("1k", "9k", "16k", "32k", "64k", "128k", "200k", "512k", "1m")
@@ -167,6 +169,8 @@ def validate_params(params: dict) -> None:
         raise ValueError("当前原生 eval 入口仅支持 openai；anthropic 请仅用于 perf")
     temperature(text(params, "TEMPERATURE"), "TEMPERATURE")
     temperature(text(params, "EVAL_TEMPERATURE"), "EVAL_TEMPERATURE")
+    temperature(text(params, "JUDGE_TEMPERATURE"), "JUDGE_TEMPERATURE")
+    positive_int(text(params, "JUDGE_MAX_TOKENS"), "JUDGE_MAX_TOKENS", allow_empty=True)
     positive_int(text(params, "EVAL_REPEATS"), "EVAL_REPEATS", allow_empty=True)
     positive_int(text(params, "EVAL_BATCH_SIZE"), "EVAL_BATCH_SIZE", allow_empty=True)
     judge_url = text(params, "JUDGE_BASE_URL")
@@ -278,6 +282,34 @@ def run_eval(params_path: str) -> int:
         builtins.print(*redacted, **kwargs)
 
     run_eval.print = safe_print
+
+    # 原生 run_eval.py 只组装 Judge 的 model_id/api_url/api_key。通过当前进程的
+    # 包装函数补充其已支持的 generation_config，不修改磁盘上的原生文件。
+    original_build_eval_command = run_eval.build_eval_command
+    judge_temperature = temperature(text(params, "JUDGE_TEMPERATURE"), "JUDGE_TEMPERATURE")
+    judge_max_tokens = positive_int(text(params, "JUDGE_MAX_TOKENS"), "JUDGE_MAX_TOKENS", allow_empty=True)
+
+    def build_eval_command_with_judge_config(args, dataset_key, run_dir=None):
+        cmd, output_dir = original_build_eval_command(args, dataset_key, run_dir)
+        if dataset_key not in ("hle", "simple_qa"):
+            return cmd, output_dir
+        if judge_temperature is None and judge_max_tokens is None:
+            return cmd, output_dir
+        try:
+            flag_index = cmd.index("--judge-model-args")
+            judge_args = json.loads(cmd[flag_index + 1])
+        except (ValueError, IndexError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"无法为 {dataset_key} 注入 Judge 采样参数: {exc}") from exc
+        generation_config = dict(judge_args.get("generation_config") or {})
+        if judge_temperature is not None:
+            generation_config["temperature"] = judge_temperature
+        if judge_max_tokens is not None:
+            generation_config["max_tokens"] = judge_max_tokens
+        judge_args["generation_config"] = generation_config
+        cmd[flag_index + 1] = json.dumps(judge_args, ensure_ascii=False)
+        return cmd, output_dir
+
+    run_eval.build_eval_command = build_eval_command_with_judge_config
 
     api_url = text(params, "API_URL")
     base_url = api_url

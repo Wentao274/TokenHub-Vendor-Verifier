@@ -22,18 +22,19 @@ pipeline {
         choice(name: 'PROTOCOL', choices: ['openai', 'anthropic'], description: '请求协议；当前原生 eval 入口仅支持 openai，anthropic 仅用于 perf')
         string(name: 'TOKENIZER', defaultValue: '', description: 'perf 计长 tokenizer 的 ModelScope 仓库名；留空则按模型名自动推断')
         string(name: 'TEMPERATURE', defaultValue: '', description: '写入 .env 的 perf 采样温度；留空则按模型名自适应')
-        string(name: 'CLIENT', defaultValue: '', description: '供应商/客户端名称，用于 perf 报告署名')
-        string(name: 'PROVIDER', defaultValue: 'unknown', description: '供应商名称，用于 eval 结果目录命名')
 
-        string(name: 'JUDGE_MODEL', defaultValue: 'deepseek-v4-pro', description: '裁判模型名称，对应 JUDGE_MODEL/--judge_model')
-        string(name: 'JUDGE_BASE_URL', defaultValue: 'https://api.deepseek.com/v1', description: '裁判模型 OpenAI 兼容 base URL，不含 /chat/completions')
-        password(name: 'JUDGE_API_KEY', defaultValue: '', description: '裁判模型 API Key；hle/simple_qa/all 必填')
-
+        string(name: 'PROVIDER', defaultValue: 'unknown', description: '[eval] 供应商名称，用于 eval 结果目录命名')
         string(name: 'EVAL_DATASETS', defaultValue: 'mmlu_pro,gpqa_diamond,longbench_v2', description: 'eval 数据集；支持单个、逗号/空格分隔的多个数据集，或 all')
         string(name: 'EVAL_TEMPERATURE', defaultValue: '1.0', description: 'eval 采样温度，0.0~2.0；留空使用框架默认值')
         string(name: 'EVAL_REPEATS', defaultValue: '', description: 'eval repeats，正整数；留空使用各数据集默认值')
         string(name: 'EVAL_BATCH_SIZE', defaultValue: '', description: 'eval batch-size，正整数；留空使用各数据集默认值')
+        string(name: 'JUDGE_MODEL', defaultValue: 'deepseek-v4-pro', description: '[eval] 裁判模型名称，对应 JUDGE_MODEL/--judge_model')
+        string(name: 'JUDGE_BASE_URL', defaultValue: 'https://api.deepseek.com/v1', description: '[eval] 裁判模型 OpenAI 兼容 base URL，不含 /chat/completions')
+        password(name: 'JUDGE_API_KEY', defaultValue: '', description: '[eval] 裁判模型 API Key；hle/simple_qa/all 必填')
+        string(name: 'JUDGE_TEMPERATURE', defaultValue: '', description: '[eval] 裁判模型采样温度，0.0~2.0；留空使用框架默认值')
+        string(name: 'JUDGE_MAX_TOKENS', defaultValue: '', description: '[eval] 裁判模型最大输出 token 数，正整数；留空使用框架默认值')
 
+        string(name: 'CLIENT', defaultValue: '', description: '[perf] 供应商/客户端名称，用于 perf 报告署名')
         string(name: 'PERF_BUCKETS', defaultValue: '32k,128k,512k', description: 'perf 上下文档位，逗号/空格分隔；可选 1k 9k 16k 32k 64k 128k 200k 512k 1m')
         string(name: 'PERF_CONCURRENCY', defaultValue: '1', description: '所有档位通用的并发数列表，逗号/空格分隔；可被下面的按档位 JSON 覆盖')
         text(name: 'PERF_BUCKET_CONCURRENCY', defaultValue: '', description: '可选：按上下文档位覆盖通用并发列表，JSON 对象。例：{"32k":[64,128],"128k":[8,16],"512k":"4,8"}。命中档位的列表替换通用列表')
@@ -88,6 +89,8 @@ pipeline {
                             JUDGE_MODEL: params.JUDGE_MODEL,
                             JUDGE_BASE_URL: params.JUDGE_BASE_URL,
                             JUDGE_API_KEY: params.JUDGE_API_KEY?.toString() ?: '',
+                            JUDGE_TEMPERATURE: params.JUDGE_TEMPERATURE,
+                            JUDGE_MAX_TOKENS: params.JUDGE_MAX_TOKENS,
                             EVAL_DATASETS: params.EVAL_DATASETS,
                             EVAL_TEMPERATURE: params.EVAL_TEMPERATURE,
                             EVAL_REPEATS: params.EVAL_REPEATS,
@@ -326,6 +329,7 @@ ENDSSH
                             <tr><th>数据集</th><td>${esc(params.EVAL_DATASETS)}</td></tr>
                             <tr><th>Temperature / Repeats / Batch size</th><td>${esc(params.EVAL_TEMPERATURE)} / ${esc(params.EVAL_REPEATS ?: '框架默认')} / ${esc(params.EVAL_BATCH_SIZE ?: '框架默认')}</td></tr>
                             <tr><th>裁判模型 / URL</th><td>${esc(params.JUDGE_MODEL)} / ${esc(params.JUDGE_BASE_URL)}</td></tr>
+                            <tr><th>裁判 Temperature / Max tokens</th><td>${esc(params.JUDGE_TEMPERATURE ?: '框架默认')} / ${esc(params.JUDGE_MAX_TOKENS ?: '框架默认')}</td></tr>
                         """ : """
                             <tr><th>上下文档位</th><td>${esc(params.PERF_BUCKETS)}</td></tr>
                             <tr><th>通用并发</th><td>${esc(params.PERF_CONCURRENCY)}</td></tr>
