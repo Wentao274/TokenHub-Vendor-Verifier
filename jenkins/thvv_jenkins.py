@@ -363,6 +363,78 @@ def check_connectivity(params_path: str) -> int:
     return 0
 
 
+def validate_openai_stream(body: str) -> None:
+    """验证 OpenAI SSE 至少包含一个 choice 及对应 finish_reason。"""
+    indices = set()
+    finish_reasons = set()
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(":"):
+            continue
+        if not line.startswith("data:"):
+            if line.startswith(("event:", "id:", "retry:")):
+                continue
+            raise RuntimeError(f"Judge 返回了非 SSE 内容: {line[:1000]}")
+        data = line[5:].strip()
+        if data == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Judge SSE chunk 不是合法 JSON: {data[:1000]}") from exc
+        choices = chunk.get("choices") if isinstance(chunk, dict) else None
+        if choices is None:
+            continue
+        if not isinstance(choices, list):
+            raise RuntimeError("Judge SSE choices 字段格式错误")
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            if choice.get("index") is not None:
+                indices.add(choice["index"])
+            if choice.get("finish_reason"):
+                finish_reasons.add(choice.get("index", 0))
+    if not indices:
+        raise RuntimeError("No valid chat completion chunks received from stream")
+    unfinished = indices - finish_reasons
+    if unfinished:
+        raise RuntimeError(f"Stream ended without a finish reason for choices {sorted(unfinished)}")
+
+
+def check_judge_connectivity(params_path: str) -> int:
+    """检查 Judge /models 及实际 stream=true 响应，提前发现空流和协议不兼容。"""
+    params = load_params(params_path)
+    validate_params(params)
+    api_url = text(params, "JUDGE_BASE_URL").rstrip("/")
+    api_key = text(params, "JUDGE_API_KEY")
+    if api_url.endswith("/chat/completions"):
+        base_url = api_url[: -len("/chat/completions")]
+        chat_url = api_url
+    else:
+        base_url = api_url
+        chat_url = f"{api_url}/chat/completions"
+    models_url = f"{base_url}/models"
+    print(f"检查 Judge Models 接口: {models_url}")
+    request_endpoint(models_url, "openai", api_key, None, timeout=30)
+    print("[OK] Judge Models 接口检查通过")
+
+    payload = {
+        "model": text(params, "JUDGE_MODEL"),
+        "messages": [{"role": "user", "content": "Reply with OK"}],
+        "max_tokens": 32,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    judge_temperature = temperature(text(params, "JUDGE_TEMPERATURE"), "JUDGE_TEMPERATURE")
+    if judge_temperature is not None:
+        payload["temperature"] = judge_temperature
+    print(f"检查 Judge 流式 Chat Completions 接口: {chat_url}")
+    body = request_endpoint(chat_url, "openai", api_key, payload, timeout=120)
+    validate_openai_stream(body)
+    print("[OK] Judge 流式 Chat Completions 连通性检查通过")
+    return 0
+
+
 def configure(params_path: str) -> int:
     params = load_params(params_path)
     validate_params(params)
@@ -941,7 +1013,7 @@ def run_perf(params_path: str, dry_run: bool = False) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    for name in ("configure", "check-connectivity", "predownload-eval", "run-eval"):
+    for name in ("configure", "check-connectivity", "check-judge-connectivity", "predownload-eval", "run-eval"):
         sub = subparsers.add_parser(name)
         sub.add_argument("--params", required=True)
     perf_parser = subparsers.add_parser("run-perf")
@@ -957,6 +1029,8 @@ def main() -> int:
         return configure(args.params)
     if args.command == "check-connectivity":
         return check_connectivity(args.params)
+    if args.command == "check-judge-connectivity":
+        return check_judge_connectivity(args.params)
     if args.command == "cleanup-processes":
         return cleanup_processes(args.params, args.proc_root, args.wait_seconds)
     if args.command == "predownload-eval":

@@ -18,14 +18,15 @@
 3. 从 `thvv/configs/env.example` 重新生成 `.env`，再用 Jenkins 参数覆盖配置。
 4. 按工作目录和命令特征清理历史 Jenkins 测试进程，不匹配其他仓库或源仓库手动测试进程。
 5. 强制直连检查被测模型的 API 和最小生成请求；失败则停止后续测试。
-6. 按测试类型准备固定 uv 虚拟环境；已存在时直接复用，不存在或不完整时才创建：
+6. 需要 Judge 时，检查 Judge `/models` 和实际流式 Chat Completions 响应，失败则停止后续测试。
+7. 按测试类型准备固定 uv 虚拟环境；已存在时直接复用，不存在或不完整时才创建：
    - eval：`WORK_DIR/.venv-eval`
    - perf：`WORK_DIR/.venv-perf`
-7. 仅对 eval：在正式评测前，按 boolean 勾选项选择的数据集预下载缺失数据。
-8. 取消全部代理环境变量，在对应 uv 虚拟环境中执行测试。
-9. 将本次构建的完整结果和日志拉取到 Jenkins，并校验 HTML 的 SHA-256。
-10. 发送仅包含 HTML 报告附件的邮件。
-11. 归档 Jenkins Artifacts，删除临时源码工作副本，保留固定 venv、数据集缓存、`results/` 和 `logs/`。
+8. 仅对 eval：在正式评测前，按 boolean 勾选项选择的数据集预下载缺失数据。
+9. 取消全部代理环境变量，在对应 uv 虚拟环境中执行测试。
+10. 将本次构建的完整结果和日志拉取到 Jenkins，并校验 HTML 的 SHA-256。
+11. 发送仅包含 HTML 报告附件的邮件。
+12. 归档 Jenkins Artifacts，删除临时源码工作副本，保留固定 venv、数据集缓存、`results/` 和 `logs/`。
 
 每次构建的 `.env` 和结果目录相互独立；固定 venv 与数据集缓存按路径复用，不会在每个构建中重复创建或下载。
 
@@ -205,7 +206,24 @@ URL 格式：
 - 日志保存在 `logs/connectivity.log`，即使没有生成 HTML 报告，也会拉取并归档。
 - 邮件正文展示连通性状态和失败日志摘要，不额外附加日志文件。
 
-### 4.2 历史测试进程清理
+### 4.2 裁判模型连通性预检
+
+当 `EVAL_DATASETS_RESOLVED` 包含 `hle`、`simple_qa`，或选择原生 `all` 时，被测模型预检通过后还会执行 Judge 预检：
+
+1. 请求 `<JUDGE_BASE_URL去掉/chat/completions>/models`。
+2. 使用 `stream=true`、`stream_options.include_usage=true` 和 `max_tokens=32` 调用 Judge `/chat/completions`。
+3. 校验 SSE 中至少有一个有效 `choice.index`，并存在对应的 `finish_reason`。
+
+检查规则：
+
+- `JUDGE_TEMPERATURE` 使用本次构建值；Kimi 默认 `1.0`。
+- 预检强制直连，不使用 `PROXY`。
+- 只有 HTTP 200 不足以判定成功：空流、非 SSE 文本、没有有效 choices、缺少 finish reason 都会判定失败。
+- 预检失败会跳过 venv、依赖安装、数据预下载和正式测试。
+- 日志位于 `logs/judge-connectivity.log`，邮件正文展示失败摘要，不附加日志文件。
+- 未选择 Judge 数据集时不执行该检查，也不会因为 Judge 服务不可用而阻塞其他 eval 或 perf 任务。
+
+### 4.3 历史测试进程清理
 
 连通性预检前，流水线会清理上一次可能遗留的测试进程。清理必须同时满足两个条件：
 
@@ -725,6 +743,17 @@ Jenkins 辅助入口会将参数注入 `judge_model_args.generation_config`，�
 这通常不是网络或数据集内容问题，而是旧版辅助脚本在加载后校验时误用 `subset not in data`。EvalScope 的 `DatasetDict` 未实现 `__contains__`，该写法会触发 `KeyError: 0`。
 
 当前辅助脚本已改为使用 `data.keys()` 判断 subset 是否存在，并验证了包含 4326 条样本的 SimpleQA 结构。遇到此错误时，请同步更新远端 `jenkins/thvv_jenkins.py` 后重新构建。原生 loader 会复用仍可用的缓存；如果上一次构建的临时工作副本已清理，重新生成处理缓存属于正常流程，无需手工删除数据。
+
+### 10.15 Judge 流式连通性预检失败
+
+查看 `logs/judge-connectivity.log` 或邮件中的 Judge 预检摘要：
+
+- 401/403：检查 `JUDGE_API_KEY` 和模型访问权限。
+- 404：检查 `JUDGE_BASE_URL` 是否应为 `/v1` 或其他 base path。
+- 空流、没有有效 choices、缺少 finish reason：检查网关 SSE 兼容性、连接超时和服务端流式生成状态。
+- 返回非 SSE 文本：检查是否返回了 HTML 错误页、普通 JSON 错误页或代理拦截内容。
+
+预检使用较小的 `max_tokens=32` 验证真实流式响应，避免大输出开销。正式评测若仍出现流式错误，可尝试降低 `EVAL_BATCH_SIZE` 和 `JUDGE_MAX_TOKENS`，并对比 `stream=false` 请求。
 
 ## 11. 推荐首次验证顺序
 

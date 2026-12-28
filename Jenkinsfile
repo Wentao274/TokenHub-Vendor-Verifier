@@ -102,6 +102,9 @@ pipeline {
                         error '请至少勾选一个 eval 数据集，或勾选 EVAL_DATASETS_ALL'
                     }
                     env.EVAL_DATASETS_RESOLVED = selectedDatasets.join(',')
+                    def resolvedDatasetList = env.EVAL_DATASETS_RESOLVED.split(',')
+                    env.REQUIRES_JUDGE = (env.EVAL_DATASETS_RESOLVED == 'all' || resolvedDatasetList.contains('hle') || resolvedDatasetList.contains('simple_qa')).toString()
+                    env.JUDGE_CONNECTIVITY_OK = 'false'
                     echo "选择的 eval 数据集: ${env.EVAL_DATASETS_RESOLVED}"
                     def jobSafe = JOB_NAME.replaceAll(/[^A-Za-z0-9_.-]/, '_')
                     def jobHash = JOB_NAME.hashCode().toString()
@@ -299,11 +302,43 @@ ENDSSH
             }
         }
 
+        stage('裁判模型连通性预检') {
+            when {
+                allOf {
+                    expression { params.TEST_TYPE == 'eval' }
+                    expression { env.CONNECTIVITY_OK == 'true' }
+                    expression { env.REQUIRES_JUDGE == 'true' }
+                }
+            }
+            steps {
+                catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                    sshagent(credentials: ["${SSH_CREDENTIALS}"]) {
+                        sh """
+ssh -o StrictHostKeyChecking=accept-new ${REMOTE_USER}@${REMOTE_HOST} << 'ENDSSH'
+set -o pipefail
+cd '${env.REMOTE_BUILD_DIR}/repo'
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy no_proxy NO_PROXY
+export no_proxy='*' NO_PROXY='*'
+python3 jenkins/thvv_jenkins.py check-judge-connectivity \
+    --params '${env.REMOTE_BUILD_DIR}/build-config.json' \
+    2>&1 | tee '${env.REMOTE_BUILD_DIR}/logs/judge-connectivity.log'
+exit \${PIPESTATUS[0]}
+ENDSSH
+"""
+                    }
+                    script {
+                        env.JUDGE_CONNECTIVITY_OK = 'true'
+                    }
+                }
+            }
+        }
+
         stage('准备共享uv虚拟环境') {
             when {
                 allOf {
                     expression { env.PREPARED == 'true' }
                     expression { env.CONNECTIVITY_OK == 'true' }
+                    expression { env.REQUIRES_JUDGE != 'true' || env.JUDGE_CONNECTIVITY_OK == 'true' }
                 }
             }
             steps {
@@ -560,6 +595,7 @@ ENDSSH
                             <tr><th>数据集</th><td>${esc(env.EVAL_DATASETS_RESOLVED)}</td></tr>
                             <tr><th>Temperature / Repeats / Batch size</th><td>${esc(params.EVAL_TEMPERATURE)} / ${esc(params.EVAL_REPEATS ?: '框架默认')} / ${esc(params.EVAL_BATCH_SIZE ?: '框架默认')}</td></tr>
                             <tr><th>裁判模型 / URL</th><td>${esc(params.JUDGE_MODEL)} / ${esc(params.JUDGE_BASE_URL)}</td></tr>
+                            <tr><th>裁判模型连通性</th><td>${env.REQUIRES_JUDGE == 'true' ? (env.JUDGE_CONNECTIVITY_OK == 'true' ? '通过' : '未通过或未执行') : '本次任务不需要 Judge'}</td></tr>
                             <tr><th>裁判 Temperature / Max tokens</th><td>${esc(params.JUDGE_TEMPERATURE ?: '框架默认')} / ${esc(params.JUDGE_MAX_TOKENS ?: '框架默认')}</td></tr>
                         """ : """
                             <tr><th>上下文档位</th><td>${esc(params.PERF_BUCKETS)}</td></tr>
@@ -584,6 +620,16 @@ ENDSSH
                             }
                             if (connectivityText) {
                                 connectivityNotice = "<h3>连通性预检日志</h3><pre style=\"white-space:pre-wrap;background:#fff3f3;padding:12px;border:1px solid #e0b4b4\">${esc(connectivityText)}</pre>"
+                            }
+                        }
+                        def judgeConnectivityLog = "${localBase}/logs/judge-connectivity.log"
+                        if (env.REQUIRES_JUDGE == 'true' && env.JUDGE_CONNECTIVITY_OK != 'true' && fileExists(judgeConnectivityLog)) {
+                            def judgeConnectivityText = readFile(judgeConnectivityLog).trim()
+                            if (judgeConnectivityText.length() > 4000) {
+                                judgeConnectivityText = judgeConnectivityText.substring(judgeConnectivityText.length() - 4000)
+                            }
+                            if (judgeConnectivityText) {
+                                connectivityNotice += "<h3>裁判模型连通性预检日志</h3><pre style=\"white-space:pre-wrap;background:#fff3f3;padding:12px;border:1px solid #e0b4b4\">${esc(judgeConnectivityText)}</pre>"
                             }
                         }
                         def emailBody = """
