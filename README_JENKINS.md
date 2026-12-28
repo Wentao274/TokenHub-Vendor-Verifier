@@ -142,7 +142,7 @@ perf_test_report.py
 | `DESCRIPTION` | 否 | 空 | 模型服务描述，仅用于邮件展示 |
 | `API_URL` | 是 | `https://example.com/v1/chat/completions` | 被测模型完整请求路径 |
 | `API_KEY` | 是 | `sk-xxx` | 被测模型密钥；无认证服务填写 `EMPTY`，不能完全留空 |
-| `MODEL_NAME` | 是 | `glm-5.3` | 请求体中的被测模型名称 |
+| `MODEL_NAME` | 是 | `glm-5.4` | 请求体中的被测模型名称 |
 | `PROTOCOL` | 是 | `openai` | eval 当前仅支持 `openai`；perf 支持 `openai` 和 `anthropic` |
 | `TOKENIZER` | 否 | 空 | perf 使用的 ModelScope tokenizer 仓库名；留空按模型名自动推断 |
 | `TEMPERATURE` | 否 | 空 | 写入 `.env` 的 perf 温度；留空按模型名自适应 |
@@ -167,16 +167,16 @@ URL 格式：
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `PROVIDER` | `unknown` | 供应商名，用于 eval 结果目录命名 |
+| `PROVIDER` | `AlayaToken` | 供应商名，用于 eval 结果目录命名 |
 | `EVAL_DATASETS` | `mmlu_pro,gpqa_diamond,longbench_v2` | 单个、逗号/空格分隔的多个数据集，或 `all` |
 | `EVAL_TEMPERATURE` | `1.0` | eval 采样温度，范围 0.0～2.0；留空使用框架默认值 |
 | `EVAL_REPEATS` | 空 | 所有选中数据集统一使用的 repeats；留空使用各数据集默认值 |
 | `EVAL_BATCH_SIZE` | 空 | 所有选中数据集统一使用的 batch size；留空使用各数据集默认值 |
-| `JUDGE_MODEL` | `deepseek-v4-pro` | 裁判模型名称 |
-| `JUDGE_BASE_URL` | `https://api.deepseek.com/v1` | 裁判模型 OpenAI 兼容 base URL |
+| `JUDGE_MODEL` | `kimi-k3.1` | 裁判模型名称 |
+| `JUDGE_BASE_URL` | `https://token-bj11.alayanew.com:26443` | 裁判模型 OpenAI 兼容 base URL |
 | `JUDGE_API_KEY` | 空 | 裁判模型密钥；`hle`、`simple_qa`、`all` 必填 |
-| `JUDGE_TEMPERATURE` | 空 | 裁判模型采样温度，范围 0.0～2.0；留空使用框架默认值 |
-| `JUDGE_MAX_TOKENS` | 空 | 裁判模型最大输出 token 数，正整数；留空使用框架默认值 |
+| `JUDGE_TEMPERATURE` | `1.0` | 裁判模型采样温度，范围 0.0～2.0；留空使用框架默认值 |
+| `JUDGE_MAX_TOKENS` | `131072` | 裁判模型最大输出 token 数，正整数；留空使用框架默认值 |
 
 `TEMPERATURE` 和 `EVAL_TEMPERATURE` 不要混淆：
 
@@ -224,11 +224,11 @@ EVAL_BATCH_SIZE=10
 ```text
 TEST_TYPE=eval
 EVAL_DATASETS=hle,simple_qa
-JUDGE_MODEL=deepseek-v4-pro
-JUDGE_BASE_URL=https://example.com/v1
+JUDGE_MODEL=kimi-k3.1
+JUDGE_BASE_URL=https://token-bj11.alayanew.com:26443
 JUDGE_API_KEY=sk-judge-xxx
-JUDGE_TEMPERATURE=0.0
-JUDGE_MAX_TOKENS=4096
+JUDGE_TEMPERATURE=1.0
+JUDGE_MAX_TOKENS=131072
 ```
 
 `EVAL_DATASETS=all` 包含需要 Judge 的数据集，因此也必须完整配置 Judge 的模型名、URL 和 Key。
@@ -270,11 +270,12 @@ results/eval/<provider>-<model>-<timestamp>/
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `CLIENT` | 空 | 供应商/客户端名称，用于 perf 报告署名 |
+| `CLIENT` | `AlayaToken` | 供应商/客户端名称，用于 perf 报告署名 |
 | `PERF_BUCKETS` | `32k,128k,512k` | 上下文档位，支持逗号或空格分隔 |
 | `PERF_CONCURRENCY` | `1` | 所有档位通用的并发数列表 |
 | `PERF_BUCKET_CONCURRENCY` | 空 | 按档位覆盖通用并发列表的 JSON 对象 |
-| `PERF_REQUESTS` | `20` | 每个“上下文档位 × 并发点”的请求数 |
+| `PERF_REQUESTS` | 空 | 每个“上下文档位 × 并发点”的通用请求数；留空按并发数使用框架默认映射 |
+| `PERF_BUCKET_REQUESTS` | 空 | 按上下文档位覆盖通用请求数的 JSON 对象 |
 
 可选上下文档位：
 
@@ -291,6 +292,18 @@ results/eval/<provider>-<model>-<timestamp>/
   "512k": "4,8"
 }
 ```
+
+`PERF_BUCKET_REQUESTS` 用于给每个上下文档位单独指定请求数，例如：
+
+```json
+{
+  "32k": 400,
+  "128k": 80,
+  "512k": 60
+}
+```
+
+命中档位的请求数会覆盖 `PERF_REQUESTS`，并应用于该档位选中的所有并发点；未命中档位继续使用 `PERF_REQUESTS`。如果 `PERF_REQUESTS` 也为空，未命中档位按并发数使用框架默认映射。
 
 `PERF_REQUESTS` 留空时，按并发数使用框架默认请求数：
 
@@ -334,6 +347,7 @@ PERF_BUCKETS=32k,128k,512k
 PERF_CONCURRENCY=1
 PERF_BUCKET_CONCURRENCY={"32k":[128],"128k":[16],"512k":[8]}
 PERF_REQUESTS=
+PERF_BUCKET_REQUESTS=
 ```
 
 实际执行：
@@ -343,6 +357,15 @@ PERF_REQUESTS=
 - `512k × 8并发 × 60请求`
 
 如果 `PERF_REQUESTS=20`，则上述每个测试点都使用 20 请求。
+
+如果需要分别指定三个档位的请求数，可改用：
+
+```text
+PERF_REQUESTS=
+PERF_BUCKET_REQUESTS={"32k":400,"128k":80,"512k":60}
+```
+
+此时不再依赖并发默认映射，而是明确执行 `32k=400`、`128k=80`、`512k=60` 请求。
 
 ### 6.5 perf 结果和原始证据
 

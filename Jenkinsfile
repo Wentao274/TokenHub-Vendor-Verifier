@@ -18,27 +18,28 @@ pipeline {
 
         string(name: 'API_URL', defaultValue: 'https://api.xxx.com/v1/chat/completions', description: '被测模型完整请求路径；OpenAI 以 /chat/completions 结尾，Anthropic 以 /v1/messages 结尾')
         password(name: 'API_KEY', defaultValue: '', description: '被测模型 API Key；无认证服务请填 EMPTY')
-        string(name: 'MODEL_NAME', defaultValue: 'your-model', description: '被测模型名称')
+        string(name: 'MODEL_NAME', defaultValue: 'glm-5.4', description: '被测模型名称')
         choice(name: 'PROTOCOL', choices: ['openai', 'anthropic'], description: '请求协议；当前原生 eval 入口仅支持 openai，anthropic 仅用于 perf')
         string(name: 'TOKENIZER', defaultValue: '', description: 'perf 计长 tokenizer 的 ModelScope 仓库名；留空则按模型名自动推断')
         string(name: 'TEMPERATURE', defaultValue: '', description: '写入 .env 的 perf 采样温度；留空则按模型名自适应')
 
-        string(name: 'PROVIDER', defaultValue: 'unknown', description: '[eval] 供应商名称，用于 eval 结果目录命名')
+        string(name: 'PROVIDER', defaultValue: 'AlayaToken', description: '[eval] 供应商名称，用于 eval 结果目录命名')
         string(name: 'EVAL_DATASETS', defaultValue: 'mmlu_pro,gpqa_diamond,longbench_v2', description: 'eval 数据集；支持单个、逗号/空格分隔的多个数据集，或 all')
         string(name: 'EVAL_TEMPERATURE', defaultValue: '1.0', description: 'eval 采样温度，0.0~2.0；留空使用框架默认值')
         string(name: 'EVAL_REPEATS', defaultValue: '', description: 'eval repeats，正整数；留空使用各数据集默认值')
         string(name: 'EVAL_BATCH_SIZE', defaultValue: '', description: 'eval batch-size，正整数；留空使用各数据集默认值')
-        string(name: 'JUDGE_MODEL', defaultValue: 'deepseek-v4-pro', description: '[eval] 裁判模型名称，对应 JUDGE_MODEL/--judge_model')
-        string(name: 'JUDGE_BASE_URL', defaultValue: 'https://api.deepseek.com/v1', description: '[eval] 裁判模型 OpenAI 兼容 base URL，不含 /chat/completions')
+        string(name: 'JUDGE_MODEL', defaultValue: 'kimi-k3.1', description: '[eval] 裁判模型名称，对应 JUDGE_MODEL/--judge_model')
+        string(name: 'JUDGE_BASE_URL', defaultValue: 'https://token-bj11.alayanew.com:26443', description: '[eval] 裁判模型 OpenAI 兼容 base URL，不含 /chat/completions')
         password(name: 'JUDGE_API_KEY', defaultValue: '', description: '[eval] 裁判模型 API Key；hle/simple_qa/all 必填')
-        string(name: 'JUDGE_TEMPERATURE', defaultValue: '', description: '[eval] 裁判模型采样温度，0.0~2.0；留空使用框架默认值')
-        string(name: 'JUDGE_MAX_TOKENS', defaultValue: '', description: '[eval] 裁判模型最大输出 token 数，正整数；留空使用框架默认值')
+        string(name: 'JUDGE_TEMPERATURE', defaultValue: '1.0', description: '[eval] 裁判模型采样温度，0.0~2.0；留空使用框架默认值')
+        string(name: 'JUDGE_MAX_TOKENS', defaultValue: '131072', description: '[eval] 裁判模型最大输出 token 数，正整数；留空使用框架默认值')
 
-        string(name: 'CLIENT', defaultValue: '', description: '[perf] 供应商/客户端名称，用于 perf 报告署名')
+        string(name: 'CLIENT', defaultValue: 'AlayaToken', description: '[perf] 供应商/客户端名称，用于 perf 报告署名')
         string(name: 'PERF_BUCKETS', defaultValue: '32k,128k,512k', description: 'perf 上下文档位，逗号/空格分隔；可选 1k 9k 16k 32k 64k 128k 200k 512k 1m')
         string(name: 'PERF_CONCURRENCY', defaultValue: '1', description: '所有档位通用的并发数列表，逗号/空格分隔；可被下面的按档位 JSON 覆盖')
         text(name: 'PERF_BUCKET_CONCURRENCY', defaultValue: '', description: '可选：按上下文档位覆盖通用并发列表，JSON 对象。例：{"32k":[64,128],"128k":[8,16],"512k":"4,8"}。命中档位的列表替换通用列表')
-        string(name: 'PERF_REQUESTS', defaultValue: '20', description: '每个“上下文档位 × 并发点”的请求数，正整数；留空按框架并发默认值映射')
+        string(name: 'PERF_REQUESTS', defaultValue: '', description: '每个“上下文档位 × 并发点”的通用请求数，正整数；留空按框架并发默认值映射')
+        text(name: 'PERF_BUCKET_REQUESTS', defaultValue: '', description: '可选：按上下文档位覆盖通用请求数，JSON 对象。例：{"32k":400,"128k":80,"512k":60}。命中档位使用指定请求数，未命中档位使用 PERF_REQUESTS')
 
         text(name: 'RECIPIENTS', defaultValue: 'liwt@zetyun.com', description: '报告邮件接收者，逗号分隔')
         string(name: 'WORK_DIR', defaultValue: '/dingofs/data2/userdata/liwt/maas-image/TokenHub-Vendor-Verifier', description: '远端 THVV 源仓库目录；每次构建在其 output/<tester>/<job>/<build_num> 下使用独立工作副本')
@@ -99,6 +100,7 @@ pipeline {
                             PERF_CONCURRENCY: params.PERF_CONCURRENCY,
                             PERF_BUCKET_CONCURRENCY: params.PERF_BUCKET_CONCURRENCY,
                             PERF_REQUESTS: params.PERF_REQUESTS,
+                            PERF_BUCKET_REQUESTS: params.PERF_BUCKET_REQUESTS,
                         ]
                         writeJSON file: configFile, json: config, pretty: 2
                         sh "chmod 600 ${configFile}"
@@ -334,7 +336,8 @@ ENDSSH
                             <tr><th>上下文档位</th><td>${esc(params.PERF_BUCKETS)}</td></tr>
                             <tr><th>通用并发</th><td>${esc(params.PERF_CONCURRENCY)}</td></tr>
                             <tr><th>分档并发覆盖</th><td>${esc(params.PERF_BUCKET_CONCURRENCY ?: '无')}</td></tr>
-                            <tr><th>每测试点请求数</th><td>${esc(params.PERF_REQUESTS ?: '框架默认')}</td></tr>
+                            <tr><th>每测试点通用请求数</th><td>${esc(params.PERF_REQUESTS ?: '按并发默认映射')}</td></tr>
+                            <tr><th>分档请求数覆盖</th><td>${esc(params.PERF_BUCKET_REQUESTS ?: '无')}</td></tr>
                         """
                         def detailTable = params.TEST_TYPE == 'eval' ? """
                             <h3>数据集执行摘要</h3>

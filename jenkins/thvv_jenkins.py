@@ -116,6 +116,24 @@ def parse_bucket_concurrency(raw: str) -> dict[str, list[int]]:
     return result
 
 
+def parse_bucket_requests(raw: str) -> dict[str, int]:
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"PERF_BUCKET_REQUESTS 不是合法 JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("PERF_BUCKET_REQUESTS 必须是 JSON 对象")
+    result = {}
+    for raw_bucket, raw_number in data.items():
+        bucket = str(raw_bucket).strip().lower()
+        if bucket not in PERF_BUCKETS:
+            raise ValueError(f"未知 perf 上下文档位: {bucket}")
+        result[bucket] = positive_int(str(raw_number).strip(), f"{bucket} 请求数")
+    return result
+
+
 def build_perf_plan(params: dict) -> list[dict]:
     buckets = [item.lower() for item in split_values(text(params, "PERF_BUCKETS"))]
     buckets = list(dict.fromkeys(buckets))
@@ -128,6 +146,7 @@ def build_perf_plan(params: dict) -> list[dict]:
     common = parse_concurrency(text(params, "PERF_CONCURRENCY"))
     overrides = parse_bucket_concurrency(text(params, "PERF_BUCKET_CONCURRENCY"))
     common_requests = positive_int(text(params, "PERF_REQUESTS"), "PERF_REQUESTS", allow_empty=True)
+    request_overrides = parse_bucket_requests(text(params, "PERF_BUCKET_REQUESTS"))
 
     plan = []
     for bucket in buckets:
@@ -135,7 +154,8 @@ def build_perf_plan(params: dict) -> list[dict]:
         if not parallels:
             raise ValueError(f"档位 {bucket} 没有可用并发数，请设置通用并发或该档位的覆盖值")
         for parallel in sorted(set(parallels)):
-            number = common_requests or DEFAULT_REQUESTS.get(parallel, 100)
+            default_number = common_requests or DEFAULT_REQUESTS.get(parallel, 100)
+            number = request_overrides.get(bucket, default_number)
             plan.append({"bucket": bucket, "parallel": parallel, "number": number})
     return plan
 
