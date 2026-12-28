@@ -3,7 +3,6 @@ pipeline {
         label 'slave-2'
     }
     options {
-        timestamps()
         skipDefaultCheckout()
     }
     environment {
@@ -25,7 +24,25 @@ pipeline {
         string(name: 'TEMPERATURE', defaultValue: '', description: '写入 .env 的 perf 采样温度；留空则按模型名自适应')
 
         string(name: 'PROVIDER', defaultValue: 'AlayaToken', description: '[eval] 供应商名称，用于 eval 结果目录命名')
-        string(name: 'EVAL_DATASETS', defaultValue: 'mmlu_pro,gpqa_diamond,longbench_v2', description: 'eval 数据集；支持单个、逗号/空格分隔的多个数据集，或 all')
+        booleanParam(name: 'EVAL_DATASETS_ALL', defaultValue: false, description: '[eval] 使用原生 all 数据集集合（不含 aime25/aime26/swe_bench_pro；勾选后忽略单项选择）')
+        booleanParam(name: 'EVAL_DATASET_AIME25', defaultValue: false, description: '[eval] aime25 数学竞赛题')
+        booleanParam(name: 'EVAL_DATASET_AIME26', defaultValue: false, description: '[eval] aime26 数学竞赛题（已废弃，建议 arxivmath）')
+        booleanParam(name: 'EVAL_DATASET_ARXIVMATH', defaultValue: false, description: '[eval] arxivmath 研究级数学题')
+        booleanParam(name: 'EVAL_DATASET_GPQA_DIAMOND', defaultValue: true, description: '[eval] gpqa_diamond 研究生级科学问答')
+        booleanParam(name: 'EVAL_DATASET_HLE', defaultValue: false, description: '[eval] hle 综合评测（需要 Judge）')
+        booleanParam(name: 'EVAL_DATASET_TAU2_BENCH', defaultValue: false, description: '[eval] tau2_bench Agent 对话评测')
+        booleanParam(name: 'EVAL_DATASET_MMLU_PRO', defaultValue: true, description: '[eval] mmlu_pro 多学科多选题')
+        booleanParam(name: 'EVAL_DATASET_SIMPLE_QA', defaultValue: false, description: '[eval] simple_qa 事实准确性评测（需要 Judge）')
+        booleanParam(name: 'EVAL_DATASET_LONGBENCH_V2', defaultValue: true, description: '[eval] longbench_v2 长上下文理解')
+        booleanParam(name: 'EVAL_DATASET_LIVE_CODE_BENCH', defaultValue: false, description: '[eval] live_code_bench 代码生成（需要 Docker）')
+        booleanParam(name: 'EVAL_DATASET_SWE_BENCH_VERIFIED_MINI_AGENTIC', defaultValue: false, description: '[eval] swe_bench_verified_mini_agentic（需要 Docker/swebench/ms_enclave）')
+        booleanParam(name: 'EVAL_DATASET_SWE_BENCH_PRO', defaultValue: false, description: '[eval] swe_bench_pro（需要 Docker/ms_enclave 和 sandbox 参数支持）')
+        booleanParam(name: 'EVAL_DATASET_MSR_VTT', defaultValue: false, description: '[eval] msr_vtt 视频描述（多模态视频）')
+        booleanParam(name: 'EVAL_DATASET_MVBENCH', defaultValue: false, description: '[eval] mvbench 视频理解（多模态视频）')
+        booleanParam(name: 'EVAL_DATASET_TVBENCH', defaultValue: false, description: '[eval] tvbench 时序视频理解（多模态视频）')
+        booleanParam(name: 'EVAL_DATASET_MATH_VISION', defaultValue: false, description: '[eval] math_vision 数学视觉推理（多模态图像）')
+        booleanParam(name: 'EVAL_DATASET_HALLUSION_BENCH', defaultValue: false, description: '[eval] hallusion_bench 幻觉检测（多模态图像）')
+        booleanParam(name: 'EVAL_DATASET_VIDEOMME_V2', defaultValue: false, description: '[eval] videomme_v2 视频理解（多模态视频，数据量较大）')
         string(name: 'EVAL_TEMPERATURE', defaultValue: '1.0', description: 'eval 采样温度，0.0~2.0；留空使用框架默认值')
         string(name: 'EVAL_REPEATS', defaultValue: '', description: 'eval repeats，正整数；留空使用各数据集默认值')
         string(name: 'EVAL_BATCH_SIZE', defaultValue: '', description: 'eval batch-size，正整数；留空使用各数据集默认值')
@@ -60,6 +77,32 @@ pipeline {
                     if (!params.RECIPIENTS?.trim()) {
                         error 'RECIPIENTS 不能为空'
                     }
+                    def datasetParams = [
+                        EVAL_DATASET_AIME25: 'aime25',
+                        EVAL_DATASET_AIME26: 'aime26',
+                        EVAL_DATASET_ARXIVMATH: 'arxivmath',
+                        EVAL_DATASET_GPQA_DIAMOND: 'gpqa_diamond',
+                        EVAL_DATASET_HLE: 'hle',
+                        EVAL_DATASET_TAU2_BENCH: 'tau2_bench',
+                        EVAL_DATASET_MMLU_PRO: 'mmlu_pro',
+                        EVAL_DATASET_SIMPLE_QA: 'simple_qa',
+                        EVAL_DATASET_LONGBENCH_V2: 'longbench_v2',
+                        EVAL_DATASET_LIVE_CODE_BENCH: 'live_code_bench',
+                        EVAL_DATASET_SWE_BENCH_VERIFIED_MINI_AGENTIC: 'swe_bench_verified_mini_agentic',
+                        EVAL_DATASET_SWE_BENCH_PRO: 'swe_bench_pro',
+                        EVAL_DATASET_MSR_VTT: 'msr_vtt',
+                        EVAL_DATASET_MVBENCH: 'mvbench',
+                        EVAL_DATASET_TVBENCH: 'tvbench',
+                        EVAL_DATASET_MATH_VISION: 'math_vision',
+                        EVAL_DATASET_HALLUSION_BENCH: 'hallusion_bench',
+                        EVAL_DATASET_VIDEOMME_V2: 'videomme_v2',
+                    ]
+                    def selectedDatasets = params.EVAL_DATASETS_ALL ? ['all'] : datasetParams.findAll { params[it.key] }.collect { it.value }
+                    if (params.TEST_TYPE == 'eval' && selectedDatasets.isEmpty()) {
+                        error '请至少勾选一个 eval 数据集，或勾选 EVAL_DATASETS_ALL'
+                    }
+                    env.EVAL_DATASETS_RESOLVED = selectedDatasets.join(',')
+                    echo "选择的 eval 数据集: ${env.EVAL_DATASETS_RESOLVED}"
                     def jobSafe = JOB_NAME.replaceAll(/[^A-Za-z0-9_.-]/, '_')
                     def jobHash = JOB_NAME.hashCode().toString()
                     env.REMOTE_BUILD_DIR = "${params.WORK_DIR}/output/${params.TESTER}/${jobSafe}-${jobHash}/${BUILD_NUMBER}"
@@ -96,7 +139,7 @@ pipeline {
                             JUDGE_API_KEY: params.JUDGE_API_KEY?.toString() ?: '',
                             JUDGE_TEMPERATURE: params.JUDGE_TEMPERATURE,
                             JUDGE_MAX_TOKENS: params.JUDGE_MAX_TOKENS,
-                            EVAL_DATASETS: params.EVAL_DATASETS,
+                            EVAL_DATASETS: env.EVAL_DATASETS_RESOLVED,
                             EVAL_TEMPERATURE: params.EVAL_TEMPERATURE,
                             EVAL_REPEATS: params.EVAL_REPEATS,
                             EVAL_BATCH_SIZE: params.EVAL_BATCH_SIZE,
@@ -428,7 +471,7 @@ ENDSSH
                         }
 
                         def testSpecificRows = params.TEST_TYPE == 'eval' ? """
-                            <tr><th>数据集</th><td>${esc(params.EVAL_DATASETS)}</td></tr>
+                            <tr><th>数据集</th><td>${esc(env.EVAL_DATASETS_RESOLVED)}</td></tr>
                             <tr><th>Temperature / Repeats / Batch size</th><td>${esc(params.EVAL_TEMPERATURE)} / ${esc(params.EVAL_REPEATS ?: '框架默认')} / ${esc(params.EVAL_BATCH_SIZE ?: '框架默认')}</td></tr>
                             <tr><th>裁判模型 / URL</th><td>${esc(params.JUDGE_MODEL)} / ${esc(params.JUDGE_BASE_URL)}</td></tr>
                             <tr><th>裁判 Temperature / Max tokens</th><td>${esc(params.JUDGE_TEMPERATURE ?: '框架默认')} / ${esc(params.JUDGE_MAX_TOKENS ?: '框架默认')}</td></tr>

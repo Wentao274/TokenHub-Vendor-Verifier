@@ -20,7 +20,7 @@
 5. 按测试类型创建独立 uv 虚拟环境：
    - eval：`.venv-eval`
    - perf：`.venv-perf`
-6. 仅对 eval：在正式评测前，按 `EVAL_DATASETS` 的选择预下载缺失数据集。
+6. 仅对 eval：在正式评测前，按 boolean 勾选项选择的数据集预下载缺失数据。
 7. 取消全部代理环境变量，在对应 uv 虚拟环境中执行测试。
 8. 将本次构建的完整结果和日志拉取到 Jenkins，并校验 HTML 的 SHA-256。
 9. 发送仅包含 HTML 报告附件的邮件。
@@ -190,7 +190,8 @@ URL 格式：
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `PROVIDER` | `AlayaToken` | 供应商名，用于 eval 结果目录命名 |
-| `EVAL_DATASETS` | `mmlu_pro,gpqa_diamond,longbench_v2` | 单个、逗号/空格分隔的多个数据集，或 `all` |
+| `EVAL_DATASETS_ALL` | `false` | 使用原生 `all` 集合；勾选后忽略单项选择 |
+| 各 `EVAL_DATASET_*` | 见下方清单 | 每个数据集一个 boolean 勾选项，可单选或多选，无需手写数据集名称 |
 | `EVAL_TEMPERATURE` | `1.0` | eval 采样温度，范围 0.0～2.0；留空使用框架默认值 |
 | `EVAL_REPEATS` | 空 | 所有选中数据集统一使用的 repeats；留空使用各数据集默认值 |
 | `EVAL_BATCH_SIZE` | 空 | 所有选中数据集统一使用的 batch size；留空使用各数据集默认值 |
@@ -199,6 +200,33 @@ URL 格式：
 | `JUDGE_API_KEY` | 空 | 裁判模型密钥；`hle`、`simple_qa`、`all` 必填 |
 | `JUDGE_TEMPERATURE` | `1.0` | 裁判模型采样温度，范围 0.0～2.0；留空使用框架默认值 |
 | `JUDGE_MAX_TOKENS` | `131072` | 裁判模型最大输出 token 数，正整数；留空使用框架默认值 |
+
+#### 数据集勾选项
+
+以下列出原生 `SUPPORTED_DATASETS` 的全部 18 个数据集。每个参数都是 `booleanParam`，默认只勾选 `gpqa_diamond`、`mmlu_pro` 和 `longbench_v2`：
+
+| Jenkins 参数 | 数据集 | 默认勾选 | 说明 |
+|---|---|---|---|
+| `EVAL_DATASET_AIME25` | `aime25` | 否 | AIME25 数学竞赛题 |
+| `EVAL_DATASET_AIME26` | `aime26` | 否 | AIME26，已废弃，建议使用 arxivmath |
+| `EVAL_DATASET_ARXIVMATH` | `arxivmath` | 否 | ArXiv-Math 研究级数学题 |
+| `EVAL_DATASET_GPQA_DIAMOND` | `gpqa_diamond` | 是 | GPQA-Diamond 研究生级问答 |
+| `EVAL_DATASET_HLE` | `hle` | 否 | Humanity's Last Exam，需要 Judge |
+| `EVAL_DATASET_TAU2_BENCH` | `tau2_bench` | 否 | tau2-bench Agent 对话评测 |
+| `EVAL_DATASET_MMLU_PRO` | `mmlu_pro` | 是 | MMLU-Pro 多学科多选题 |
+| `EVAL_DATASET_SIMPLE_QA` | `simple_qa` | 否 | SimpleQA，需要 Judge |
+| `EVAL_DATASET_LONGBENCH_V2` | `longbench_v2` | 是 | LongBench v2 长上下文理解 |
+| `EVAL_DATASET_LIVE_CODE_BENCH` | `live_code_bench` | 否 | LiveCodeBench，推荐 Docker |
+| `EVAL_DATASET_SWE_BENCH_VERIFIED_MINI_AGENTIC` | `swe_bench_verified_mini_agentic` | 否 | 需要 Docker、swebench、ms_enclave |
+| `EVAL_DATASET_SWE_BENCH_PRO` | `swe_bench_pro` | 否 | 需要 Docker、ms_enclave 和 sandbox 支持 |
+| `EVAL_DATASET_MSR_VTT` | `msr_vtt` | 否 | MSR-VTT 视频描述 |
+| `EVAL_DATASET_MVBENCH` | `mvbench` | 否 | MVBench 视频理解，默认 action_antonym |
+| `EVAL_DATASET_TVBENCH` | `tvbench` | 否 | TVBench 时序视频理解，默认 action_count |
+| `EVAL_DATASET_MATH_VISION` | `math_vision` | 否 | MathVision 图像数学推理 |
+| `EVAL_DATASET_HALLUSION_BENCH` | `hallusion_bench` | 否 | HallusionBench 图像幻觉检测 |
+| `EVAL_DATASET_VIDEOMME_V2` | `videomme_v2` | 否 | Video-MME-v2 视频理解，数据量较大 |
+
+Jenkins 会将勾选结果组装为 `EVAL_DATASETS_RESOLVED` 并传给现有辅助脚本。`EVAL_DATASETS_ALL=true` 时使用原生 `all` 集合，忽略单项选择；该集合不包含 `aime25`、`aime26` 和 `swe_bench_pro`，需要时可单独勾选它们。至少必须选择一个数据集，否则构建会在远端任务执行前失败。
 
 `TEMPERATURE` 和 `EVAL_TEMPERATURE` 不要混淆：
 
@@ -214,19 +242,21 @@ URL 格式：
 ```text
 TEST_TYPE=eval
 PROVIDER=zhipu
-EVAL_DATASETS=mmlu_pro
+EVAL_DATASET_MMLU_PRO=true
 EVAL_TEMPERATURE=1.0
 EVAL_REPEATS=1
 EVAL_BATCH_SIZE=10
 ```
 
-不需要 Judge 时，Judge 参数不会参与该数据集的评分。
+单选前请先取消其他数据集勾选项。不需要 Judge 时，Judge 参数不会参与该数据集的评分。
 
 ### 5.3 多数据集示例
 
 ```text
 TEST_TYPE=eval
-EVAL_DATASETS=mmlu_pro,gpqa_diamond,longbench_v2
+EVAL_DATASET_MMLU_PRO=true
+EVAL_DATASET_GPQA_DIAMOND=true
+EVAL_DATASET_LONGBENCH_V2=true
 EVAL_TEMPERATURE=1.0
 EVAL_REPEATS=
 EVAL_BATCH_SIZE=
@@ -245,7 +275,8 @@ EVAL_BATCH_SIZE=10
 
 ```text
 TEST_TYPE=eval
-EVAL_DATASETS=hle,simple_qa
+EVAL_DATASET_HLE=true
+EVAL_DATASET_SIMPLE_QA=true
 JUDGE_MODEL=kimi-k3.1
 JUDGE_BASE_URL=https://token-bj11.alayanew.com:26443
 JUDGE_API_KEY=sk-judge-xxx
@@ -253,7 +284,7 @@ JUDGE_TEMPERATURE=1.0
 JUDGE_MAX_TOKENS=131072
 ```
 
-`EVAL_DATASETS=all` 包含需要 Judge 的数据集，因此也必须完整配置 Judge 的模型名、URL 和 Key。
+`EVAL_DATASETS_ALL=true` 包含需要 Judge 的数据集，因此也必须完整配置 Judge 的模型名、URL 和 Key。
 
 ### 5.5 代理和数据集预下载
 
@@ -282,9 +313,9 @@ PROXY=http://proxy.example.com:8080
 
 预下载规则：
 
-- 只处理 `EVAL_DATASETS` 明确选择的数据集，未选择的任务不会下载。
+- 只处理 boolean 参数明确勾选的数据集，未勾选的任务不会下载。
 - 单个或多个数据集按选择顺序处理。
-- `EVAL_DATASETS=all` 按原生 `run_eval.py` 的全部任务集合展开，与正式评测一致；其中可能包含大型视频数据，请谨慎使用。
+- `EVAL_DATASETS_ALL=true` 按原生 `run_eval.py` 的全部任务集合展开，与正式评测一致；其中可能包含大型视频数据，请谨慎使用。
 - 通过 adapter 的 `load()` 仅加载 test/few-shot 数据，不执行 `_post_process_samples()`，不会触发 SWE/Docker 镜像构建。
 - 原生 loader 会按精确缓存键复用完整缓存，只下载缺失部分；本地 `.mirror_complete` 镜像直接跳过下载。
 - 加载后校验 test/few-shot 的所需 subset 和样本数，空数据或缺失 subset 会被视为失败。
@@ -650,6 +681,12 @@ Jenkins 辅助入口会将参数注入 `judge_model_args.generation_config`，�
 - 其他 4xx/5xx：检查模型名、服务错误响应和网关状态。
 
 预检强制直连，不会使用 `PROXY`。如果模型服务只能通过特定代理访问，需要调整网络或在 Job 运行主机上配置对应直连路由，而不是让正式评测隐式使用下载代理。
+
+### 10.14 数据集下载成功后提示 `预下载数据集 ... 失败: 0`
+
+这通常不是网络或数据集内容问题，而是旧版辅助脚本在加载后校验时误用 `subset not in data`。EvalScope 的 `DatasetDict` 未实现 `__contains__`，该写法会触发 `KeyError: 0`。
+
+当前辅助脚本已改为使用 `data.keys()` 判断 subset 是否存在，并验证了包含 4326 条样本的 SimpleQA 结构。遇到此错误时，请同步更新远端 `jenkins/thvv_jenkins.py` 后重新构建。原生 loader 会复用仍可用的缓存；如果上一次构建的临时工作副本已清理，重新生成处理缓存属于正常流程，无需手工删除数据。
 
 ## 11. 推荐首次验证顺序
 

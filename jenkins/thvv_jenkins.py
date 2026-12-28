@@ -564,7 +564,7 @@ def validate_loaded_dataset(name: str, data, adapter) -> None:
     else:
         required = list(getattr(adapter, "subset_list", None) or keys)
     for subset in required:
-        if subset not in data:
+        if subset not in keys:
             raise RuntimeError(f"{name} 缺少所需 subset: {subset}")
         if len(data[subset]) == 0:
             raise RuntimeError(f"{name} 的 subset {subset} 没有样本")
