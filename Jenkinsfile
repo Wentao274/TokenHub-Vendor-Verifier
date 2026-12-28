@@ -112,6 +112,44 @@ pipeline {
                     env.DATASETS_READY = 'false'
                     echo "测试类型: ${params.TEST_TYPE}"
                     echo "远端独立构建目录: ${env.REMOTE_BUILD_DIR}"
+                    echo '=== 构建参数（敏感值不打印） ==='
+                    def displayValue = { value ->
+                        return value == null || value.toString().isEmpty() ? '<空>' : value.toString()
+                    }
+                    def parameterLog = [
+                        TEST_TYPE: params.TEST_TYPE,
+                        TESTER: params.TESTER,
+                        DESCRIPTION: params.DESCRIPTION,
+                        API_URL: params.API_URL,
+                        MODEL_NAME: params.MODEL_NAME,
+                        PROTOCOL: params.PROTOCOL,
+                        TOKENIZER: params.TOKENIZER,
+                        TEMPERATURE: params.TEMPERATURE,
+                        PROVIDER: params.PROVIDER,
+                        CLIENT: params.CLIENT,
+                        EVAL_DATASETS_ALL: params.EVAL_DATASETS_ALL,
+                        EVAL_DATASETS_RESOLVED: env.EVAL_DATASETS_RESOLVED,
+                        EVAL_TEMPERATURE: params.EVAL_TEMPERATURE,
+                        EVAL_REPEATS: params.EVAL_REPEATS,
+                        EVAL_BATCH_SIZE: params.EVAL_BATCH_SIZE,
+                        JUDGE_MODEL: params.JUDGE_MODEL,
+                        JUDGE_BASE_URL: params.JUDGE_BASE_URL,
+                        JUDGE_TEMPERATURE: params.JUDGE_TEMPERATURE,
+                        JUDGE_MAX_TOKENS: params.JUDGE_MAX_TOKENS,
+                        PERF_BUCKETS: params.PERF_BUCKETS,
+                        PERF_CONCURRENCY: params.PERF_CONCURRENCY,
+                        PERF_BUCKET_CONCURRENCY: params.PERF_BUCKET_CONCURRENCY,
+                        PERF_REQUESTS: params.PERF_REQUESTS,
+                        PERF_BUCKET_REQUESTS: params.PERF_BUCKET_REQUESTS,
+                        RECIPIENTS: params.RECIPIENTS,
+                        WORK_DIR: params.WORK_DIR,
+                    ]
+                    parameterLog.each { name, value ->
+                        echo "${name}=${displayValue(value)}"
+                    }
+                    echo 'API_KEY=<不打印>'
+                    echo 'JUDGE_API_KEY=<不打印>'
+                    echo "PROXY=${params.PROXY ? '<已设置，不打印>' : '<未设置>'}"
                 }
             }
         }

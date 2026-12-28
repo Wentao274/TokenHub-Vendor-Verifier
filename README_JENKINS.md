@@ -126,6 +126,8 @@ perf_test_report.py
 6. 保存 Job，打开 `Build with Parameters`。
 7. 填写参数后点击 `Build`。
 
+构建开始后，`检查构建参数` 阶段会在 Console Output 中打印通用、eval 和 perf 参数值，便于核对本次输入。`API_KEY`、`JUDGE_API_KEY` 不会打印，`PROXY` 也只显示是否设置，避免密钥或代理认证信息进入日志。
+
 使用内联脚本时需注意：
 
 - Jenkins 执行的是 Job 中保存的脚本副本。仓库中的 `Jenkinsfile` 后续如有修改，必须重新复制并更新 Job 中的脚本，Jenkins 不会自动同步。
