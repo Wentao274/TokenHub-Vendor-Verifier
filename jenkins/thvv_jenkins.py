@@ -211,6 +211,77 @@ def validate_params(params: dict) -> None:
         build_perf_plan(params)
 
 
+def request_endpoint(url: str, protocol: str, api_key: str, payload: dict | None, timeout: int) -> str:
+    """使用无代理 opener 请求端点，并返回响应正文；错误信息不包含密钥。"""
+    import urllib.error
+    import urllib.request
+
+    headers = {"Accept": "application/json"}
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if api_key and api_key != "EMPTY":
+        if protocol == "anthropic":
+            headers["x-api-key"] = api_key
+            headers["anthropic-version"] = "2023-06-01"
+        else:
+            headers["Authorization"] = f"Bearer {api_key}"
+    request = urllib.request.Request(url, data=data, headers=headers, method="POST" if payload is not None else "GET")
+    try:
+        with proxy_environment(""):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(request, timeout=timeout) as response:
+                status = response.status
+                body = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        body = exc.read(2000).decode("utf-8", errors="replace")
+        hint = "；请检查 API_KEY 是否正确或是否有访问权限" if exc.code in (401, 403) else ""
+        raise RuntimeError(f"HTTP {exc.code}{hint}，URL={url}，响应={body}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"无法连接被测模型，URL={url}，原因={exc}") from exc
+    if status != 200:
+        raise RuntimeError(f"HTTP {status}，URL={url}，响应={body[:2000]}")
+    return body
+
+
+def check_connectivity(params_path: str) -> int:
+    """参考 evalscope-test：先检查 models，再发送最小生成请求验证协议和模型。"""
+    params = load_params(params_path)
+    validate_params(params)
+    api_url = text(params, "API_URL").rstrip("/")
+    api_key = text(params, "API_KEY")
+    model = text(params, "MODEL_NAME")
+    protocol = text(params, "PROTOCOL")
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 10,
+    }
+
+    if protocol == "anthropic":
+        endpoint = api_url if api_url.endswith("/messages") else f"{api_url}/messages"
+        print(f"检查 Anthropic Messages 接口: {endpoint}")
+        request_endpoint(endpoint, protocol, api_key, payload, timeout=60)
+        print("[OK] Anthropic Messages 连通性检查通过")
+        return 0
+
+    if api_url.endswith("/chat/completions"):
+        base_url = api_url[: -len("/chat/completions")]
+        chat_url = api_url
+    else:
+        base_url = api_url
+        chat_url = f"{api_url}/chat/completions"
+    models_url = f"{base_url}/models"
+    print(f"检查 OpenAI Models 接口: {models_url}")
+    request_endpoint(models_url, protocol, api_key, None, timeout=30)
+    print("[OK] Models 接口检查通过")
+    print(f"检查 OpenAI Chat Completions 接口: {chat_url}")
+    request_endpoint(chat_url, protocol, api_key, payload, timeout=60)
+    print("[OK] Chat Completions 连通性检查通过")
+    return 0
+
+
 def configure(params_path: str) -> int:
     params = load_params(params_path)
     validate_params(params)
@@ -785,7 +856,7 @@ def run_perf(params_path: str, dry_run: bool = False) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    for name in ("configure", "predownload-eval", "run-eval"):
+    for name in ("configure", "check-connectivity", "predownload-eval", "run-eval"):
         sub = subparsers.add_parser(name)
         sub.add_argument("--params", required=True)
     perf_parser = subparsers.add_parser("run-perf")
@@ -795,6 +866,8 @@ def main() -> int:
 
     if args.command == "configure":
         return configure(args.params)
+    if args.command == "check-connectivity":
+        return check_connectivity(args.params)
     if args.command == "predownload-eval":
         return predownload_eval(args.params)
     if args.command == "run-eval":

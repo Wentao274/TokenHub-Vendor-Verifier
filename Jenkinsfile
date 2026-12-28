@@ -64,6 +64,7 @@ pipeline {
                     def jobHash = JOB_NAME.hashCode().toString()
                     env.REMOTE_BUILD_DIR = "${params.WORK_DIR}/output/${params.TESTER}/${jobSafe}-${jobHash}/${BUILD_NUMBER}"
                     env.PREPARED = 'false'
+                    env.CONNECTIVITY_OK = 'false'
                     env.ENV_READY = 'false'
                     env.DATASETS_READY = 'false'
                     echo "测试类型: ${params.TEST_TYPE}"
@@ -146,9 +147,39 @@ ENDSSH
             }
         }
 
-        stage('创建独立uv虚拟环境') {
+        stage('被测模型连通性预检') {
             when {
                 expression { env.PREPARED == 'true' }
+            }
+            steps {
+                catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                    sshagent(credentials: ["${SSH_CREDENTIALS}"]) {
+                        sh """
+ssh -o StrictHostKeyChecking=accept-new ${REMOTE_USER}@${REMOTE_HOST} << 'ENDSSH'
+set -o pipefail
+cd '${env.REMOTE_BUILD_DIR}/repo'
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy no_proxy NO_PROXY
+export no_proxy='*' NO_PROXY='*'
+python3 jenkins/thvv_jenkins.py check-connectivity \
+    --params '${env.REMOTE_BUILD_DIR}/build-config.json' \
+    2>&1 | tee '${env.REMOTE_BUILD_DIR}/logs/connectivity.log'
+exit \${PIPESTATUS[0]}
+ENDSSH
+"""
+                    }
+                    script {
+                        env.CONNECTIVITY_OK = 'true'
+                    }
+                }
+            }
+        }
+
+        stage('创建独立uv虚拟环境') {
+            when {
+                allOf {
+                    expression { env.PREPARED == 'true' }
+                    expression { env.CONNECTIVITY_OK == 'true' }
+                }
             }
             steps {
                 catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
@@ -415,12 +446,24 @@ ENDSSH
                             <h3>性能测试矩阵</h3>
                             <table><tr><th>上下文档位</th><th>并发数</th><th>请求数</th></tr>${detailRows}</table>
                         """
+                        def connectivityNotice = ''
+                        def connectivityLog = "${localBase}/logs/connectivity.log"
+                        if (env.CONNECTIVITY_OK != 'true' && fileExists(connectivityLog)) {
+                            def connectivityText = readFile(connectivityLog).trim()
+                            if (connectivityText.length() > 4000) {
+                                connectivityText = connectivityText.substring(connectivityText.length() - 4000)
+                            }
+                            if (connectivityText) {
+                                connectivityNotice = "<h3>连通性预检日志</h3><pre style=\"white-space:pre-wrap;background:#fff3f3;padding:12px;border:1px solid #e0b4b4\">${esc(connectivityText)}</pre>"
+                            }
+                        }
                         def emailBody = """
                         <html><body style="font-family:Arial,sans-serif;color:#222">
                         <h2>TokenHub Vendor Verifier ${esc(params.TEST_TYPE.toUpperCase())} 测试报告 - 构建 #${BUILD_NUMBER}</h2>
                         <p>原始 HTML 报告作为附件发送，文件内容未经过邮件模板修改。</p>
                         <table border="1" cellspacing="0" cellpadding="7" style="border-collapse:collapse">
                             <tr><th>构建状态</th><td>${esc(currentBuild.currentResult)}</td></tr>
+                            <tr><th>被测模型连通性</th><td>${env.CONNECTIVITY_OK == 'true' ? '通过' : '未通过或未执行'}</td></tr>
                             <tr><th>测试人员</th><td>${esc(params.TESTER)}</td></tr>
                             <tr><th>模型 / 协议</th><td>${esc(params.MODEL_NAME)} / ${esc(params.PROTOCOL)}</td></tr>
                             <tr><th>API URL</th><td>${esc(params.API_URL)}</td></tr>
@@ -430,6 +473,7 @@ ENDSSH
                             <tr><th>远端输出目录</th><td>${esc(env.REMOTE_BUILD_DIR)}/results</td></tr>
                         </table>
                         ${detailTable}
+                        ${connectivityNotice}
                         <p>Jenkins 构建地址：<a href="${esc(env.BUILD_URL)}">${esc(env.BUILD_URL)}</a></p>
                         <p>完整原始输出已归档到 Jenkins Artifacts；此邮件由 Jenkins 自动发送，请勿回复。</p>
                         </body></html>
