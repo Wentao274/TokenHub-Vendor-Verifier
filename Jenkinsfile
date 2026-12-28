@@ -15,6 +15,7 @@ pipeline {
         choice(name: 'TEST_TYPE', choices: ['eval', 'perf'], description: '测试类型：eval=效果评测，perf=性能压测')
         string(name: 'TESTER', defaultValue: 'liwt', description: '测试人员；用于隔离输出目录，仅支持字母、数字、点、下划线和短横线')
         string(name: 'DESCRIPTION', defaultValue: '', description: '模型服务描述，仅用于邮件展示')
+        string(name: 'PROXY', defaultValue: '', description: '依赖安装及外部数据集直连失败重试使用的代理，如 http://proxy.example.com:8080；留空不使用代理，本地/缓存/ModelScope 优先直连，正式测试前取消')
 
         string(name: 'API_URL', defaultValue: 'https://api.xxx.com/v1/chat/completions', description: '被测模型完整请求路径；OpenAI 以 /chat/completions 结尾，Anthropic 以 /v1/messages 结尾')
         password(name: 'API_KEY', defaultValue: '', description: '被测模型 API Key；无认证服务请填 EMPTY')
@@ -64,6 +65,7 @@ pipeline {
                     env.REMOTE_BUILD_DIR = "${params.WORK_DIR}/output/${params.TESTER}/${jobSafe}-${jobHash}/${BUILD_NUMBER}"
                     env.PREPARED = 'false'
                     env.ENV_READY = 'false'
+                    env.DATASETS_READY = 'false'
                     echo "测试类型: ${params.TEST_TYPE}"
                     echo "远端独立构建目录: ${env.REMOTE_BUILD_DIR}"
                 }
@@ -79,6 +81,7 @@ pipeline {
                             BUILD_NUMBER: BUILD_NUMBER,
                             BUILD_URL: env.BUILD_URL ?: '',
                             TEST_TYPE: params.TEST_TYPE,
+                            PROXY: params.PROXY,
                             API_URL: params.API_URL,
                             API_KEY: params.API_KEY?.toString() ?: '',
                             MODEL_NAME: params.MODEL_NAME,
@@ -120,6 +123,7 @@ mkdir -p "\${RUN_REPO}" "\${RESULT_DIR}/eval" "\${RESULT_DIR}/perf" "\${BUILD_DI
 chmod 600 "\${BUILD_DIR}/build-config.json"
 
 # 硬链接复用大型数据集，源仓库的 output、git 元数据和 venv 不进入构建副本。
+# 后续依赖安装和数据下载只写 RUN_REPO 独立目录，不写回源仓库文件。
 find "\${SOURCE_DIR}" -mindepth 1 -maxdepth 1 \
     ! -name '.git' \
     ! -name 'output' \
@@ -153,14 +157,36 @@ ENDSSH
 ssh -o StrictHostKeyChecking=accept-new ${REMOTE_USER}@${REMOTE_HOST} << 'ENDSSH'
 set -euo pipefail
 cd '${env.REMOTE_BUILD_DIR}/repo'
+PROXY_URL=\$(python3 -c 'import json; print(json.load(open("${env.REMOTE_BUILD_DIR}/build-config.json")).get("PROXY") or "")')
+clear_proxy() {
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy no_proxy NO_PROXY
+}
+set_proxy() {
+    clear_proxy
+    if [ -n "\${PROXY_URL}" ]; then
+        export http_proxy="\${PROXY_URL}" https_proxy="\${PROXY_URL}"
+        export HTTP_PROXY="\${PROXY_URL}" HTTPS_PROXY="\${PROXY_URL}"
+        export ALL_PROXY="\${PROXY_URL}" all_proxy="\${PROXY_URL}"
+        echo "依赖安装阶段使用客户指定代理"
+    else
+        echo "未配置代理，依赖安装使用直连"
+    fi
+}
+trap clear_proxy EXIT
+set_proxy
 if [ '${params.TEST_TYPE}' = 'eval' ]; then
     uv venv --seed -p 3.10 .venv-eval
     uv pip install --python .venv-eval -r thvv/eval/requirements.txt
-    uv run --python .venv-eval python -c 'import sys; print("eval Python:", sys.executable)'
-    uv run --python .venv-eval evalscope --version
 else
     uv venv --seed -p 3.10 .venv-perf
     uv pip install --python .venv-perf -r thvv/perf/requirements.txt
+fi
+clear_proxy
+trap - EXIT
+if [ '${params.TEST_TYPE}' = 'eval' ]; then
+    uv run --python .venv-eval python -c 'import sys; print("eval Python:", sys.executable)'
+    uv run --python .venv-eval evalscope --version
+else
     uv run --python .venv-perf python -c 'import sys; print("perf Python:", sys.executable)'
     uv run --python .venv-perf evalscope --version
 fi
@@ -174,7 +200,7 @@ ENDSSH
             }
         }
 
-        stage('执行eval测试') {
+        stage('按选择预下载eval数据集') {
             when {
                 allOf {
                     expression { env.ENV_READY == 'true' }
@@ -186,8 +212,49 @@ ENDSSH
                     sshagent(credentials: ["${SSH_CREDENTIALS}"]) {
                         sh """
 ssh -o StrictHostKeyChecking=accept-new ${REMOTE_USER}@${REMOTE_HOST} << 'ENDSSH'
+set -euo pipefail
+cd '${env.REMOTE_BUILD_DIR}/repo'
+clear_proxy() {
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy no_proxy NO_PROXY
+}
+trap clear_proxy EXIT
+clear_proxy
+echo "数据集加载优先直连；仅外部网络直连失败时由辅助脚本按需使用代理"
+set +e
+uv run --python .venv-eval python jenkins/thvv_jenkins.py predownload-eval \
+    --params '${env.REMOTE_BUILD_DIR}/build-config.json' \
+    2>&1 | tee '${env.REMOTE_BUILD_DIR}/logs/predownload-eval.log'
+STATUS=\${PIPESTATUS[0]}
+set -e
+clear_proxy
+trap - EXIT
+exit \${STATUS}
+ENDSSH
+"""
+                    }
+                    script {
+                        env.DATASETS_READY = 'true'
+                    }
+                }
+            }
+        }
+
+        stage('执行eval测试') {
+            when {
+                allOf {
+                    expression { env.DATASETS_READY == 'true' }
+                    expression { params.TEST_TYPE == 'eval' }
+                }
+            }
+            steps {
+                catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                    sshagent(credentials: ["${SSH_CREDENTIALS}"]) {
+                        sh """
+ssh -o StrictHostKeyChecking=accept-new ${REMOTE_USER}@${REMOTE_HOST} << 'ENDSSH'
 set -o pipefail
 cd '${env.REMOTE_BUILD_DIR}/repo'
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy no_proxy NO_PROXY
+export no_proxy='*' NO_PROXY='*'
 set -a
 source thvv/configs/.env
 set +a
@@ -216,6 +283,8 @@ ENDSSH
 ssh -o StrictHostKeyChecking=accept-new ${REMOTE_USER}@${REMOTE_HOST} << 'ENDSSH'
 set -o pipefail
 cd '${env.REMOTE_BUILD_DIR}/repo'
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy no_proxy NO_PROXY
+export no_proxy='*' NO_PROXY='*'
 python3 jenkins/thvv_jenkins.py run-perf \
     --params '${env.REMOTE_BUILD_DIR}/build-config.json' \
     2>&1 | tee '${env.REMOTE_BUILD_DIR}/logs/perf.log'

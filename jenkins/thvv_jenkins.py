@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +32,7 @@ ENV_KEYS = (
     "JUDGE_TEMPERATURE",
     "JUDGE_MAX_TOKENS",
 )
-SECRET_KEYS = {"API_KEY", "JUDGE_API_KEY"}
+SECRET_KEYS = {"API_KEY", "JUDGE_API_KEY", "PROXY"}
 PERF_BUCKETS = ("1k", "9k", "16k", "32k", "64k", "128k", "200k", "512k", "1m")
 DEFAULT_REQUESTS = {1: 20, 4: 40, 8: 60, 16: 80, 32: 120, 64: 200, 128: 400}
 
@@ -187,6 +188,9 @@ def validate_params(params: dict) -> None:
         raise ValueError("PROTOCOL 仅支持 openai 或 anthropic")
     if test_type == "eval" and protocol != "openai":
         raise ValueError("当前原生 eval 入口仅支持 openai；anthropic 请仅用于 perf")
+    proxy = text(params, "PROXY")
+    if proxy and not re.match(r"^https?://[^\s]+$", proxy):
+        raise ValueError("PROXY 必须是合法的 http(s) 代理地址，且不能包含空白字符")
     temperature(text(params, "TEMPERATURE"), "TEMPERATURE")
     temperature(text(params, "EVAL_TEMPERATURE"), "EVAL_TEMPERATURE")
     temperature(text(params, "JUDGE_TEMPERATURE"), "JUDGE_TEMPERATURE")
@@ -264,6 +268,35 @@ def configure(params_path: str) -> int:
     return 0
 
 
+def native_eval_argv(params: dict, datasets: str) -> list[str]:
+    """复用原生参数解析，确保预下载与正式评测使用同一数据集配置。"""
+    api_url = text(params, "API_URL")
+    base_url = api_url
+    for suffix in ("/chat/completions", "/v1/messages"):
+        if base_url.endswith(suffix):
+            base_url = base_url[: -len(suffix)]
+            break
+    argv = [
+        "run_eval.py",
+        "--datasets", datasets,
+        "--model_name", text(params, "MODEL_NAME"),
+        "--provider", text(params, "PROVIDER") or "unknown",
+        "--base_url", base_url,
+        "--api_key", text(params, "API_KEY"),
+        "--judge_model", text(params, "JUDGE_MODEL"),
+        "--judge_base_url", text(params, "JUDGE_BASE_URL"),
+        "--judge_api_key", text(params, "JUDGE_API_KEY"),
+    ]
+    for flag, value in (
+        ("--temperature", text(params, "EVAL_TEMPERATURE")),
+        ("--repeats", text(params, "EVAL_REPEATS")),
+        ("--eval_batch_size", text(params, "EVAL_BATCH_SIZE")),
+    ):
+        if value:
+            argv.extend((flag, value))
+    return argv
+
+
 def run_eval(params_path: str) -> int:
     params = load_params(params_path)
     validate_params(params)
@@ -311,6 +344,7 @@ def run_eval(params_path: str) -> int:
 
     def build_eval_command_with_judge_config(args, dataset_key, run_dir=None):
         cmd, output_dir = original_build_eval_command(args, dataset_key, run_dir)
+        cmd = configure_local_media(cmd, dataset_key)
         if dataset_key not in ("hle", "simple_qa"):
             return cmd, output_dir
         if judge_temperature is None and judge_max_tokens is None:
@@ -331,33 +365,7 @@ def run_eval(params_path: str) -> int:
 
     run_eval.build_eval_command = build_eval_command_with_judge_config
 
-    api_url = text(params, "API_URL")
-    base_url = api_url
-    for suffix in ("/chat/completions", "/v1/messages"):
-        if base_url.endswith(suffix):
-            base_url = base_url[: -len(suffix)]
-            break
-
-    argv = [
-        "run_eval.py",
-        "--datasets", normalize_datasets(params),
-        "--model_name", text(params, "MODEL_NAME"),
-        "--provider", text(params, "PROVIDER") or "unknown",
-        "--base_url", base_url,
-        "--api_key", text(params, "API_KEY"),
-        "--judge_model", text(params, "JUDGE_MODEL"),
-        "--judge_base_url", text(params, "JUDGE_BASE_URL"),
-        "--judge_api_key", text(params, "JUDGE_API_KEY"),
-    ]
-    optional_values = (
-        ("--temperature", text(params, "EVAL_TEMPERATURE")),
-        ("--repeats", text(params, "EVAL_REPEATS")),
-        ("--eval_batch_size", text(params, "EVAL_BATCH_SIZE")),
-    )
-    for flag, value in optional_values:
-        if value:
-            argv.extend((flag, value))
-    sys.argv = argv
+    sys.argv = native_eval_argv(params, normalize_datasets(params))
     run_eval.main()
     return 0
 
@@ -365,6 +373,283 @@ def run_eval(params_path: str) -> int:
 def run_command(command: list[str], cwd: Path = ROOT) -> None:
     print("+ " + shlex.join(command), flush=True)
     subprocess.run(command, cwd=cwd, check=True)
+
+
+def selected_eval_datasets(params: dict, run_eval) -> list[str]:
+    selected = normalize_datasets(params)
+    if selected == "all":
+        known, unknown = run_eval.resolve_datasets("all")
+        return known + unknown
+    return selected.split(",")
+
+
+def command_option(cmd: list[str], flag: str, default=None):
+    try:
+        return cmd[cmd.index(flag) + 1]
+    except (ValueError, IndexError):
+        return default
+
+
+def configure_local_media(cmd: list[str], name: str) -> list[str]:
+    """MSR-VTT 必须使用本地视频和对应 HF 标注，禁止把外部 URL 当作离线数据。"""
+    if name != "msr_vtt":
+        return cmd
+    raw_args = command_option(cmd, "--dataset-args", "{}")
+    dataset_args = json.loads(raw_args)
+    extra = dataset_args.setdefault("msr_vtt", {}).setdefault("extra_params", {})
+    video_dir = extra.get("video_dir") or str(ROOT / "thvv" / "eval" / "datasets" / "msr_vtt" / "test_1k")
+    video_root = Path(video_dir).resolve()
+    videos = list(video_root.rglob("*.mp4")) if video_root.is_dir() else []
+    if not videos or not any(path.stat().st_size > 0 for path in videos):
+        raise RuntimeError(f"msr_vtt 需要包含 MP4 的本地视频目录，当前无效: {video_root}")
+    extra["video_dir"] = str(video_root)
+    if command_option(cmd, "--dataset-hub") is None:
+        cmd.extend(["--dataset-hub", "huggingface"])
+    if command_option(cmd, "--dataset-args") is None:
+        cmd.extend(["--dataset-args", json.dumps(dataset_args, ensure_ascii=False)])
+    else:
+        index = cmd.index("--dataset-args")
+        cmd[index + 1] = json.dumps(dataset_args, ensure_ascii=False)
+    return cmd
+
+
+def predownload_task_config(params: dict, name: str, run_eval, task_config_class):
+    """从正式评测命令提取 dataset_dir/dataset_args，避免两套配置漂移。"""
+    sys.argv = native_eval_argv(params, name)
+    args = run_eval.parse_args()
+    cmd, _ = run_eval.build_eval_command(args, name, "jenkins-predownload")
+    cmd = configure_local_media(cmd, name)
+    dataset_dir = command_option(cmd, "--dataset-dir", run_eval.default_dataset_dir())
+    dataset_args = json.loads(command_option(cmd, "--dataset-args", "{}"))
+    config_kwargs = {"dataset_dir": dataset_dir, "dataset_args": dataset_args}
+    dataset_hub = command_option(cmd, "--dataset-hub")
+    if dataset_hub:
+        config_kwargs["dataset_hub"] = dataset_hub
+    config = task_config_class(**config_kwargs)
+    return config, dataset_args
+
+
+@contextmanager
+def proxy_environment(proxy: str):
+    """仅在需要代理的操作期间设置环境变量，退出后完整恢复原环境。"""
+    keys = (
+        "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+        "ALL_PROXY", "all_proxy", "no_proxy", "NO_PROXY",
+    )
+    previous = {key: os.environ.get(key) for key in keys}
+    for key in keys:
+        os.environ.pop(key, None)
+    if proxy:
+        for key in keys[:6]:
+            os.environ[key] = proxy
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def is_network_error(exc: Exception) -> bool:
+    message = f"{type(exc).__name__}: {exc}".lower()
+    patterns = (
+        "connection", "timeout", "timed out", "network", "ssl", "eof",
+        "502", "503", "504", "dns", "unreachable", "reset by peer", "forbidden",
+    )
+    return any(pattern in message for pattern in patterns)
+
+
+def ensure_preload_dependencies(datasets: list[str], proxy: str = "") -> None:
+    """安装选中任务加载数据所需的额外依赖；仅安装期间使用代理。"""
+    import importlib.util
+
+    requirements = []
+    if "tau2_bench" in datasets and importlib.util.find_spec("tau2") is None:
+        requirements.append(("tau2", "git+https://github.com/sierra-research/tau2-bench@v0.2.0"))
+    if "swe_bench_verified_mini_agentic" in datasets and importlib.util.find_spec("swebench") is None:
+        requirements.append(("swebench", "swebench==4.1.0"))
+    if any(name.startswith("swe_bench") for name in datasets) and importlib.util.find_spec("ms_enclave") is None:
+        requirements.append(("ms_enclave", "ms_enclave"))
+
+    if not requirements:
+        return
+    with proxy_environment(proxy):
+        for import_name, package in requirements:
+            print(f"[MISS] {import_name} Python 依赖，开始安装")
+            run_command(["uv", "pip", "install", "--python", ".venv-eval", package])
+
+
+def validate_loaded_dataset(name: str, data, adapter) -> None:
+    """校验 load-only 返回的数据，残缺或空数据不得进入正式评测。"""
+    if data is None or not hasattr(data, "keys"):
+        raise RuntimeError(f"{name} 未返回有效 DatasetDict")
+    keys = list(data.keys())
+    if not keys:
+        raise RuntimeError(f"{name} 返回空 DatasetDict")
+    if getattr(adapter, "reformat_subset", False):
+        required = keys
+    else:
+        required = list(getattr(adapter, "subset_list", None) or keys)
+    for subset in required:
+        if subset not in data:
+            raise RuntimeError(f"{name} 缺少所需 subset: {subset}")
+        if len(data[subset]) == 0:
+            raise RuntimeError(f"{name} 的 subset {subset} 没有样本")
+
+
+def load_dataset_only(adapter):
+    """只加载 test/few-shot 数据，不执行样本后处理或 Docker 构建。"""
+    load = getattr(adapter, "load", None)
+    if not callable(load):
+        return adapter.load_dataset(), None
+    result = load()
+    if isinstance(result, tuple):
+        return result
+    return result, None
+
+
+def iter_sample_metadata(data):
+    for subset in data.values():
+        for sample in subset:
+            yield getattr(sample, "metadata", None) or {}
+
+
+def validate_local_video(path: str) -> None:
+    if not path or str(path).startswith(("http://", "https://")):
+        raise RuntimeError(f"视频仍引用外部地址而非本地文件: {path}")
+    video = Path(path)
+    if not video.is_file() or video.stat().st_size == 0:
+        raise RuntimeError(f"本地视频不存在或为空: {video}")
+
+
+def validate_video_against_archive(output_path: str, archive_file: str, member_name: str) -> None:
+    """ZIP 解压后的字节必须与 member 一致，识别非零截断和损坏文件。"""
+    import zipfile
+    import zlib
+
+    output = Path(output_path)
+    if not output.is_file():
+        raise RuntimeError(f"视频文件不存在: {output}")
+    with zipfile.ZipFile(archive_file) as archive:
+        info = archive.getinfo(member_name)
+    if output.stat().st_size != info.file_size:
+        raise RuntimeError(
+            f"视频大小与归档不一致: {output}，实际 {output.stat().st_size}，应为 {info.file_size}"
+        )
+    crc = 0
+    with open(output, "rb") as handle:
+        for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            crc = zlib.crc32(chunk, crc)
+    if crc != info.CRC:
+        raise RuntimeError(f"视频 CRC 与归档不一致: {output}")
+
+
+def validate_archive_videos(name: str, adapter, data) -> None:
+    """只校验本次样本引用的视频；重复样本按输出路径去重。"""
+    if not hasattr(adapter, "_cache_output_path"):
+        return
+    import importlib
+    import zipfile
+
+    adapter_module = sys.modules[type(adapter).__module__]
+    utils = importlib.import_module(type(adapter).__module__.rsplit(".", 1)[0] + ".utils")
+    checked = set()
+    for metadata in iter_sample_metadata(data):
+        if name == "videomme_v2":
+            video_id = str(metadata["video_id"])
+            output = adapter._cache_output_path(video_id)
+            if str(output) in checked:
+                continue
+            archive = adapter.source_dataset.download_file(f"videos/{utils.archive_name(video_id)}")
+            member = utils.find_archive_member(archive, video_id)
+        else:
+            subset = metadata["subset"]
+            video_name = str(metadata["video"])
+            if name == "tvbench" and getattr(adapter, "local_video_dir", None):
+                validate_local_video(adapter._local_video_path(adapter.local_video_dir, subset, video_name))
+                continue
+            output = adapter._cache_output_path(subset, video_name)
+            if str(output) in checked:
+                continue
+            if name == "mvbench":
+                archive_name = adapter_module.SUBSET_SPECS[subset].archive
+                archive = adapter.source_dataset.download_file(f"video/{archive_name}")
+                member = utils.find_archive_member(archive, subset, video_name)
+            else:
+                archive = adapter.source_dataset.download_file(utils.archive_path(subset, video_name))
+                with zipfile.ZipFile(archive) as zip_file:
+                    member = utils.find_archive_member(zip_file, video_name)
+        validate_video_against_archive(output, archive, member)
+        checked.add(str(output))
+
+
+def validate_selected_media(name: str, adapter, data) -> None:
+    if name == "msr_vtt":
+        for metadata in iter_sample_metadata(data):
+            validate_local_video(str(metadata.get("video") or ""))
+    elif name in ("mvbench", "tvbench", "videomme_v2"):
+        validate_archive_videos(name, adapter, data)
+
+
+def load_and_validate_selected(name: str, adapter) -> None:
+    test_dataset, fewshot_dataset = load_dataset_only(adapter)
+    validate_loaded_dataset(name, test_dataset, adapter)
+    if fewshot_dataset is not None:
+        validate_loaded_dataset(f"{name} few-shot", fewshot_dataset, adapter)
+    validate_selected_media(name, adapter, test_dataset)
+
+
+def predownload_selected_dataset(name: str, config, proxy: str, get_benchmark) -> None:
+    """本地/缓存/ModelScope 直接加载；仅 HF 网络错误时使用代理重试。"""
+    adapter = None
+    try:
+        with proxy_environment(""):
+            adapter = get_benchmark(name, config=config)
+            load_and_validate_selected(name, adapter)
+        print(f"[DIRECT] {name}: 数据已通过直连加载并校验")
+        return
+    except Exception as exc:
+        dataset_hub = str(getattr(adapter, "dataset_hub", "") or getattr(config, "dataset_hub", "") or "modelscope")
+        if dataset_hub.lower() != "huggingface" or not proxy or not is_network_error(exc):
+            raise
+        print(f"[PROXY] {name}: 外部网络直连失败（{type(exc).__name__}），使用代理重试")
+
+    with proxy_environment(proxy):
+        adapter = get_benchmark(name, config=config)
+        load_and_validate_selected(name, adapter)
+    print(f"[OK] {name}: 数据已通过代理下载并校验")
+
+
+def predownload_eval(params_path: str) -> int:
+    params = load_params(params_path)
+    validate_params(params)
+    scripts_dir = ROOT / "thvv" / "eval" / "scripts"
+    sys.path.insert(0, str(scripts_dir))
+    import run_eval  # noqa: PLC0415
+    from evalscope.api.registry import get_benchmark  # noqa: PLC0415
+    from evalscope.config import TaskConfig  # noqa: PLC0415
+
+    datasets = selected_eval_datasets(params, run_eval)
+    print("本次预下载数据集: " + ", ".join(datasets))
+    ensure_preload_dependencies(datasets, text(params, "PROXY"))
+
+    for name in datasets:
+        try:
+            config, dataset_args = predownload_task_config(params, name, run_eval, TaskConfig)
+            local_path = (dataset_args.get(name) or {}).get("local_path")
+            if local_path and Path(local_path).is_dir():
+                print(f"[LOCAL] {name}: 使用本地完整镜像 {local_path}，无需下载")
+                continue
+
+            print(f"[LOAD] {name}: 优先直连校验缓存并下载缺失数据")
+            predownload_selected_dataset(name, config, text(params, "PROXY"), get_benchmark)
+            print(f"[OK] {name}: 选定数据已就绪")
+        except Exception as exc:
+            raise RuntimeError(f"预下载数据集 {name} 失败: {exc}") from exc
+    print("所有选定数据集均已就绪；后续正式评测将取消代理。")
+    return 0
 
 
 def discover_run(results_dir: Path, bucket: str, parallel: int, before: set[str]) -> str:
@@ -500,7 +785,7 @@ def run_perf(params_path: str, dry_run: bool = False) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    for name in ("configure", "run-eval"):
+    for name in ("configure", "predownload-eval", "run-eval"):
         sub = subparsers.add_parser(name)
         sub.add_argument("--params", required=True)
     perf_parser = subparsers.add_parser("run-perf")
@@ -510,6 +795,8 @@ def main() -> int:
 
     if args.command == "configure":
         return configure(args.params)
+    if args.command == "predownload-eval":
+        return predownload_eval(args.params)
     if args.command == "run-eval":
         return run_eval(args.params)
     return run_perf(args.params, args.dry_run)

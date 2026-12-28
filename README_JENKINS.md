@@ -19,10 +19,11 @@
 4. 按测试类型创建独立 uv 虚拟环境：
    - eval：`.venv-eval`
    - perf：`.venv-perf`
-5. 在对应 uv 虚拟环境中执行测试。
-6. 将本次构建的完整结果和日志拉取到 Jenkins，并校验 HTML 的 SHA-256。
-7. 发送仅包含 HTML 报告附件的邮件。
-8. 归档 Jenkins Artifacts，删除包含配置和虚拟环境的临时工作副本，保留 `results/` 和 `logs/`。
+5. 仅对 eval：在正式评测前，按 `EVAL_DATASETS` 的选择预下载缺失数据集。
+6. 取消全部代理环境变量，在对应 uv 虚拟环境中执行测试。
+7. 将本次构建的完整结果和日志拉取到 Jenkins，并校验 HTML 的 SHA-256。
+8. 发送仅包含 HTML 报告附件的邮件。
+9. 归档 Jenkins Artifacts，删除包含配置和虚拟环境的临时工作副本，保留 `results/` 和 `logs/`。
 
 每次构建使用独立目录，支持不同构建并行执行，不共享 `.env`、虚拟环境或结果目录。
 
@@ -140,6 +141,7 @@ perf_test_report.py
 | `TEST_TYPE` | 是 | `eval` | 测试类型：`eval` 或 `perf` |
 | `TESTER` | 是 | `liwt` | 测试人员，用于输出目录隔离；仅支持字母、数字、点、下划线和短横线 |
 | `DESCRIPTION` | 否 | 空 | 模型服务描述，仅用于邮件展示 |
+| `PROXY` | 否 | 空 | 依赖安装及外部数据集直连失败重试使用的 http(s) 代理；留空不使用代理，正式测试前取消 |
 | `API_URL` | 是 | `https://example.com/v1/chat/completions` | 被测模型完整请求路径 |
 | `API_KEY` | 是 | `sk-xxx` | 被测模型密钥；无认证服务填写 `EMPTY`，不能完全留空 |
 | `MODEL_NAME` | 是 | `glm-5.4` | 请求体中的被测模型名称 |
@@ -233,7 +235,61 @@ JUDGE_MAX_TOKENS=131072
 
 `EVAL_DATASETS=all` 包含需要 Judge 的数据集，因此也必须完整配置 Judge 的模型名、URL 和 Key。
 
-### 5.5 eval 结果和原始证据
+### 5.5 代理和数据集预下载
+
+`PROXY` 只用于以下阶段：
+
+1. 创建 uv 虚拟环境并安装 `requirements.txt` 中的依赖。
+2. 正式 eval 前下载本次选中但尚未缓存的数据集，以及选中任务加载数据所需的额外依赖（例如 `tau2_bench`、SWE-Bench 相关包）。
+
+数据集加载不会在整个预下载阶段一律设置代理，而是按以下来源处理：
+
+- 本地完整镜像：不下载、不设置代理。
+- 已有缓存：先直连加载并校验，命中缓存时不需要代理。
+- ModelScope：使用直连，不因为配置了 `PROXY` 就自动切换代理。
+- Hugging Face：先清空代理并尝试直连；只有出现连接、超时、SSL、DNS、502/503/504 等网络错误时，才使用 `PROXY` 重试。
+- GitHub/PyPI 额外依赖：仅在实际缺少并安装对应包时使用代理。
+
+每次直连或代理操作都有独立环境作用域，结束后恢复原环境，不会把代理变量带入下一阶段。
+
+代理格式：
+
+```text
+PROXY=http://proxy.example.com:8080
+```
+
+留空表示直连。代理地址不能包含空白字符；如代理包含认证信息，应避免在日志或其他公开位置展示。
+
+预下载规则：
+
+- 只处理 `EVAL_DATASETS` 明确选择的数据集，未选择的任务不会下载。
+- 单个或多个数据集按选择顺序处理。
+- `EVAL_DATASETS=all` 按原生 `run_eval.py` 的全部任务集合展开，与正式评测一致；其中可能包含大型视频数据，请谨慎使用。
+- 通过 adapter 的 `load()` 仅加载 test/few-shot 数据，不执行 `_post_process_samples()`，不会触发 SWE/Docker 镜像构建。
+- 原生 loader 会按精确缓存键复用完整缓存，只下载缺失部分；本地 `.mirror_complete` 镜像直接跳过下载。
+- 加载后校验 test/few-shot 的所需 subset 和样本数，空数据或缺失 subset 会被视为失败。
+- `mvbench`、`tvbench`、`videomme_v2` 按本次实际样本逐个核对本地视频与 ZIP member 的大小和 CRC，空文件、截断文件和损坏文件都会阻止正式评测。
+- `msr_vtt` 与正式 eval 共用仓库内的 `thvv/eval/datasets/msr_vtt/test_1k` 本地视频和 Hugging Face 标注源，逐个校验样本引用的本地文件；缺少本地视频时明确失败，不使用外部视频 URL。
+- `videomme_v2` 与正式评测一致使用 `archive` 视频源，并执行幂等校验/下载。
+- 任一所需数据集预下载失败都会阻止正式评测，避免断代理后在评测阶段再次联网。
+- Jenkins 不额外执行 `rm -rf` 清理数据集缓存；不完整缓存由原生 loader 按自身恢复机制处理。
+
+阶段隔离：
+
+- `uv` 依赖安装完成后立即取消代理。
+- 数据集预下载完成后立即取消代理。
+- 正式 eval 和 perf 开始前都会再次清空 `http_proxy`、`https_proxy`、`ALL_PROXY` 及其大小写变体，并设置 `no_proxy='*'`、`NO_PROXY='*'`。
+- 预下载日志保存在本次构建的 `logs/predownload-eval.log`；正式 eval 日志仍保存在 `logs/eval.log`。
+
+代理和预下载不会破坏原始仓库文件：
+
+- `PROXY` 只修改当前构建进程的环境变量，不写回源仓库的 `.env` 或其他配置。
+- 每次构建使用独立 `RUN_REPO` 工作副本，源仓库文件只读复用；`.env` 在副本中解除硬链接后重新生成。
+- Python 依赖只安装到本构建的 `.venv-eval` 或 `.venv-perf`。
+- 新增/更新的数据集缓存只写入本构建工作副本，不写回源仓库；已有缓存由原生 loader 按自身恢复机制处理。
+- 源仓库中客户手动执行的历史结果不会因代理或预下载而被修改，本次测试结果仍写入独立的 `build_num/results`。
+
+### 5.6 eval 结果和原始证据
 
 结果位于本次构建的 `results/eval/` 下，典型结构为：
 
@@ -552,6 +608,17 @@ ls -lh thvv/perf/datasets_clean/
 ```
 
 Jenkins 辅助入口会将参数注入 `judge_model_args.generation_config`，无需修改原生 `run_eval.py`。
+
+### 10.12 数据集预下载或代理连接失败
+
+检查 `logs/predownload-eval.log` 中失败的数据集名称，并确认：
+
+1. `PROXY` 是合法的 http(s) 地址，远端可以经该代理访问 ModelScope、Hugging Face、PyPI 或 GitHub。
+2. 只选择了本次实际需要的数据集；不要为少量测试误选 `all`。
+3. 数据集缓存目录有足够磁盘空间，尤其是 `videomme_v2` 和其他视频任务。
+4. 本地镜像包含 `.mirror_complete` 时无需重复下载，可检查镜像标记是否完整。
+
+预下载失败时正式 eval 不会启动。预下载成功后会取消代理，正式评测不会再使用该代理。
 
 ## 11. 推荐首次验证顺序
 
