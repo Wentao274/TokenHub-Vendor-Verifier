@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -61,6 +62,12 @@ def positive_int(value: str, name: str, allow_empty: bool = False) -> int | None
         return None
     if not re.fullmatch(r"[1-9][0-9]*", value):
         raise ValueError(f"{name} 必须是正整数，当前值: {value!r}")
+    return int(value)
+
+
+def non_negative_int(value: str, name: str) -> int:
+    if not re.fullmatch(r"[0-9]+", value):
+        raise ValueError(f"{name} 必须是非负整数，当前值: {value!r}")
     return int(value)
 
 
@@ -152,7 +159,8 @@ def build_perf_plan(params: dict) -> list[dict]:
 
     common = parse_concurrency(text(params, "PERF_CONCURRENCY"))
     overrides = parse_bucket_concurrency(text(params, "PERF_BUCKET_CONCURRENCY"))
-    common_requests = positive_int(text(params, "PERF_REQUESTS"), "PERF_REQUESTS", allow_empty=True)
+    raw_requests = text(params, "PERF_REQUESTS").lower()
+    common_requests = None if raw_requests in ("", "auto") else positive_int(raw_requests, "PERF_REQUESTS")
     request_overrides = parse_bucket_requests(text(params, "PERF_BUCKET_REQUESTS"))
 
     plan = []
@@ -203,12 +211,22 @@ def validate_params(params: dict) -> None:
     positive_int(text(params, "JUDGE_MAX_TOKENS"), "JUDGE_MAX_TOKENS", allow_empty=True)
     positive_int(text(params, "EVAL_REPEATS"), "EVAL_REPEATS", allow_empty=True)
     positive_int(text(params, "EVAL_BATCH_SIZE"), "EVAL_BATCH_SIZE", allow_empty=True)
+    positive_int(text(params, "EVAL_LIMIT"), "EVAL_LIMIT", allow_empty=True)
+    positive_int(text(params, "EVAL_MAX_TOKENS"), "EVAL_MAX_TOKENS", allow_empty=True)
+    non_negative_int(text(params, "PERF_COOLDOWN") or "120", "PERF_COOLDOWN")
     judge_url = text(params, "JUDGE_BASE_URL")
     if judge_url and not re.match(r"^https?://", judge_url):
         raise ValueError("JUDGE_BASE_URL 必须是 http(s) 绝对地址")
 
     if test_type == "eval":
         datasets = normalize_datasets(params).split(",")
+        subsets = split_values(text(params, "EVAL_SUBSET_LIST"))
+        if subsets:
+            invalid = sorted(set(subsets) - {"airline", "retail", "telecom"})
+            if invalid:
+                raise ValueError(f"EVAL_SUBSET_LIST 包含不支持的领域: {', '.join(invalid)}")
+            if not set(datasets) & {"tau2_bench", "all"}:
+                raise ValueError("EVAL_SUBSET_LIST 仅用于 tau2_bench，请同时勾选该数据集或使用原生 all")
         if set(datasets) & {"hle", "simple_qa", "all"}:
             for key in ("JUDGE_MODEL", "JUDGE_BASE_URL", "JUDGE_API_KEY"):
                 if not text(params, key):
@@ -515,6 +533,9 @@ def native_eval_argv(params: dict, datasets: str) -> list[str]:
         ("--temperature", text(params, "EVAL_TEMPERATURE")),
         ("--repeats", text(params, "EVAL_REPEATS")),
         ("--eval_batch_size", text(params, "EVAL_BATCH_SIZE")),
+        ("--limit", text(params, "EVAL_LIMIT")),
+        ("--max_tokens", text(params, "EVAL_MAX_TOKENS")),
+        ("--subset_list", ",".join(split_values(text(params, "EVAL_SUBSET_LIST")))),
     ):
         if value:
             argv.extend((flag, value))
@@ -946,15 +967,21 @@ def run_perf(params_path: str, dry_run: bool = False) -> int:
         return 0
 
     perf_venv = venv_path(params, ".venv-perf")
+    cooldown = non_negative_int(text(params, "PERF_COOLDOWN") or "120", "PERF_COOLDOWN")
     results_dir = ROOT / "thvv" / "perf" / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
     execution_file = results_dir / "jenkins-perf-execution.json"
     run_tags = []
+    previous_bucket = None
 
     for item in plan:
         bucket = item["bucket"]
         parallel = item["parallel"]
         number = item["number"]
+        if previous_bucket is not None and bucket != previous_bucket and cooldown > 0:
+            print(f"档位切换 {previous_bucket} -> {bucket}，冷却 {cooldown} 秒")
+            time.sleep(cooldown)
+        previous_bucket = bucket
         before = {path.name for path in results_dir.glob(f"perf-{bucket}-p{parallel}-*")}
         run_command([
             "uv", "run", "--python", perf_venv,

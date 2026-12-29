@@ -46,6 +46,9 @@ pipeline {
         string(name: 'EVAL_TEMPERATURE', defaultValue: '1.0', description: 'eval 采样温度，0.0~2.0；留空使用框架默认值')
         string(name: 'EVAL_REPEATS', defaultValue: '', description: 'eval repeats，正整数；留空使用各数据集默认值')
         string(name: 'EVAL_BATCH_SIZE', defaultValue: '', description: 'eval batch-size，正整数；留空使用各数据集默认值')
+        string(name: 'EVAL_LIMIT', defaultValue: '', description: '每个数据集最多评测 N 条，正整数，用于冒烟验证；留空运行全量')
+        string(name: 'EVAL_MAX_TOKENS', defaultValue: '', description: '被测模型最大输出 token 数，正整数；留空使用框架按模型和数据集推断的默认值')
+        string(name: 'EVAL_SUBSET_LIST', defaultValue: '', description: 'tau2_bench 领域子集，逗号分隔：airline,retail,telecom；留空使用默认全部领域')
         string(name: 'JUDGE_MODEL', defaultValue: 'kimi-k3.1', description: '[eval] 裁判模型名称，对应 JUDGE_MODEL/--judge_model')
         string(name: 'JUDGE_BASE_URL', defaultValue: 'https://token-bj11.alayanew.com:26443', description: '[eval] 裁判模型 OpenAI 兼容 base URL，不含 /chat/completions')
         password(name: 'JUDGE_API_KEY', defaultValue: '', description: '[eval] 裁判模型 API Key；hle/simple_qa/all 必填')
@@ -53,11 +56,12 @@ pipeline {
         string(name: 'JUDGE_MAX_TOKENS', defaultValue: '131072', description: '[eval] 裁判模型最大输出 token 数，正整数；留空使用框架默认值')
 
         string(name: 'CLIENT', defaultValue: 'AlayaToken', description: '[perf] 供应商/客户端名称，用于 perf 报告署名')
-        string(name: 'PERF_BUCKETS', defaultValue: '32k,128k,512k', description: 'perf 上下文档位，逗号/空格分隔；可选 1k 9k 16k 32k 64k 128k 200k 512k 1m')
-        string(name: 'PERF_CONCURRENCY', defaultValue: '1', description: '所有档位通用的并发数列表，逗号/空格分隔；可被下面的按档位 JSON 覆盖')
-        text(name: 'PERF_BUCKET_CONCURRENCY', defaultValue: '', description: '可选：按上下文档位覆盖通用并发列表，JSON 对象。例：{"32k":[64,128],"128k":[8,16],"512k":"4,8"}。命中档位的列表替换通用列表')
-        string(name: 'PERF_REQUESTS', defaultValue: '', description: '每个“上下文档位 × 并发点”的通用请求数，正整数；留空按框架并发默认值映射')
-        text(name: 'PERF_BUCKET_REQUESTS', defaultValue: '', description: '可选：按上下文档位覆盖通用请求数，JSON 对象。例：{"32k":400,"128k":80,"512k":60}。命中档位使用指定请求数，未命中档位使用 PERF_REQUESTS')
+        string(name: 'PERF_BUCKETS', defaultValue: '1k,9k,16k,32k,64k,128k,200k,512k', description: 'perf 上下文档位，逗号/空格分隔；默认与原生 bench-all 一致（不含 1m）')
+        string(name: 'PERF_CONCURRENCY', defaultValue: '1,8,32,64,128', description: '原生默认并发梯度，所有档位通用；下面的分档 JSON 会按原生上限覆盖对应档位')
+        text(name: 'PERF_BUCKET_CONCURRENCY', defaultValue: '{"64k":[1,8,32,64],"128k":[1,8,32],"200k":[1,8,16],"512k":[1,8],"1m":[1,8]}', description: '原生分档并发上限：64k≤64、128k≤32、200k≤16、512k/1m≤8；命中档位替换通用列表。自定义通用列表且不希望分档覆盖时请清空')
+        string(name: 'PERF_REQUESTS', defaultValue: 'auto', description: 'auto=按原生请求数映射：1→20、4→40、8→60、16→80、32→120、64→200、128→400、其他→100；填正整数则所有测试点统一覆盖')
+        text(name: 'PERF_BUCKET_REQUESTS', defaultValue: '{}', description: '按上下文档位覆盖通用请求数，默认 {} 表示不覆盖。例：{"32k":400,"128k":80,"512k":60}')
+        string(name: 'PERF_COOLDOWN', defaultValue: '120', description: '上下文档位之间的冷却秒数，与原生 BUCKET_COOLDOWN 默认一致；0 表示不等待')
 
         text(name: 'RECIPIENTS', defaultValue: 'liwt@zetyun.com', description: '报告邮件接收者，逗号分隔')
         string(name: 'WORK_DIR', defaultValue: '/dingofs/data2/userdata/liwt/maas-image/TokenHub-Vendor-Verifier', description: '远端 THVV 源仓库目录；每次构建在其 output/<tester>/<job>/<build_num> 下使用独立工作副本')
@@ -137,6 +141,9 @@ pipeline {
                         EVAL_TEMPERATURE: params.EVAL_TEMPERATURE,
                         EVAL_REPEATS: params.EVAL_REPEATS,
                         EVAL_BATCH_SIZE: params.EVAL_BATCH_SIZE,
+                        EVAL_LIMIT: params.EVAL_LIMIT,
+                        EVAL_MAX_TOKENS: params.EVAL_MAX_TOKENS,
+                        EVAL_SUBSET_LIST: params.EVAL_SUBSET_LIST,
                         JUDGE_MODEL: params.JUDGE_MODEL,
                         JUDGE_BASE_URL: params.JUDGE_BASE_URL,
                         JUDGE_TEMPERATURE: params.JUDGE_TEMPERATURE,
@@ -146,6 +153,7 @@ pipeline {
                         PERF_BUCKET_CONCURRENCY: params.PERF_BUCKET_CONCURRENCY,
                         PERF_REQUESTS: params.PERF_REQUESTS,
                         PERF_BUCKET_REQUESTS: params.PERF_BUCKET_REQUESTS,
+                        PERF_COOLDOWN: params.PERF_COOLDOWN,
                         RECIPIENTS: params.RECIPIENTS,
                         WORK_DIR: params.WORK_DIR,
                     ]
@@ -188,11 +196,15 @@ pipeline {
                             EVAL_TEMPERATURE: params.EVAL_TEMPERATURE,
                             EVAL_REPEATS: params.EVAL_REPEATS,
                             EVAL_BATCH_SIZE: params.EVAL_BATCH_SIZE,
+                            EVAL_LIMIT: params.EVAL_LIMIT,
+                            EVAL_MAX_TOKENS: params.EVAL_MAX_TOKENS,
+                            EVAL_SUBSET_LIST: params.EVAL_SUBSET_LIST,
                             PERF_BUCKETS: params.PERF_BUCKETS,
                             PERF_CONCURRENCY: params.PERF_CONCURRENCY,
                             PERF_BUCKET_CONCURRENCY: params.PERF_BUCKET_CONCURRENCY,
                             PERF_REQUESTS: params.PERF_REQUESTS,
                             PERF_BUCKET_REQUESTS: params.PERF_BUCKET_REQUESTS,
+                            PERF_COOLDOWN: params.PERF_COOLDOWN,
                         ]
                         writeJSON file: configFile, json: config, pretty: 2
                         sh "chmod 600 ${configFile}"
@@ -594,6 +606,8 @@ ENDSSH
                         def testSpecificRows = params.TEST_TYPE == 'eval' ? """
                             <tr><th>数据集</th><td>${esc(env.EVAL_DATASETS_RESOLVED)}</td></tr>
                             <tr><th>Temperature / Repeats / Batch size</th><td>${esc(params.EVAL_TEMPERATURE)} / ${esc(params.EVAL_REPEATS ?: '框架默认')} / ${esc(params.EVAL_BATCH_SIZE ?: '框架默认')}</td></tr>
+                            <tr><th>Limit / Subset list</th><td>${esc(params.EVAL_LIMIT ?: '全量')} / ${esc(params.EVAL_SUBSET_LIST ?: '默认全部领域')}</td></tr>
+                            <tr><th>被测模型 Max tokens</th><td>${esc(params.EVAL_MAX_TOKENS ?: '框架自动推断')}</td></tr>
                             <tr><th>裁判模型 / URL</th><td>${esc(params.JUDGE_MODEL)} / ${esc(params.JUDGE_BASE_URL)}</td></tr>
                             <tr><th>裁判模型连通性</th><td>${env.REQUIRES_JUDGE == 'true' ? (env.JUDGE_CONNECTIVITY_OK == 'true' ? '通过' : '未通过或未执行') : '本次任务不需要 Judge'}</td></tr>
                             <tr><th>裁判 Temperature / Max tokens</th><td>${esc(params.JUDGE_TEMPERATURE ?: '框架默认')} / ${esc(params.JUDGE_MAX_TOKENS ?: '框架默认')}</td></tr>
@@ -603,6 +617,7 @@ ENDSSH
                             <tr><th>分档并发覆盖</th><td>${esc(params.PERF_BUCKET_CONCURRENCY ?: '无')}</td></tr>
                             <tr><th>每测试点通用请求数</th><td>${esc(params.PERF_REQUESTS ?: '按并发默认映射')}</td></tr>
                             <tr><th>分档请求数覆盖</th><td>${esc(params.PERF_BUCKET_REQUESTS ?: '无')}</td></tr>
+                            <tr><th>档间冷却秒数</th><td>${esc(params.PERF_COOLDOWN)}</td></tr>
                         """
                         def detailTable = params.TEST_TYPE == 'eval' ? """
                             <h3>数据集执行摘要</h3>

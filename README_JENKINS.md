@@ -250,6 +250,9 @@ URL 格式：
 | `EVAL_TEMPERATURE` | `1.0` | eval 采样温度，范围 0.0～2.0；留空使用框架默认值 |
 | `EVAL_REPEATS` | 空 | 所有选中数据集统一使用的 repeats；留空使用各数据集默认值 |
 | `EVAL_BATCH_SIZE` | 空 | 所有选中数据集统一使用的 batch size；留空使用各数据集默认值 |
+| `EVAL_LIMIT` | 空 | 每个数据集最多评测 N 条，正整数，用于冒烟验证；留空运行全量 |
+| `EVAL_MAX_TOKENS` | 空 | 被测模型最大输出 token 数，正整数；留空使用框架自动推断值 |
+| `EVAL_SUBSET_LIST` | 空 | tau2_bench 领域子集，逗号分隔 `airline,retail,telecom`；留空使用默认全部领域 |
 | `JUDGE_MODEL` | `kimi-k3.1` | 裁判模型名称 |
 | `JUDGE_BASE_URL` | `https://token-bj11.alayanew.com:26443` | 裁判模型 OpenAI 兼容 base URL |
 | `JUDGE_API_KEY` | 空 | 裁判模型密钥；`hle`、`simple_qa`、`all` 必填 |
@@ -298,12 +301,14 @@ Jenkins 会将勾选结果组装为 `EVAL_DATASETS_RESOLVED` 并传给现有辅�
 TEST_TYPE=eval
 PROVIDER=zhipu
 EVAL_DATASET_MMLU_PRO=true
+EVAL_LIMIT=10
+EVAL_MAX_TOKENS=2048
 EVAL_TEMPERATURE=1.0
 EVAL_REPEATS=1
 EVAL_BATCH_SIZE=10
 ```
 
-单选前请先取消其他数据集勾选项。不需要 Judge 时，Judge 参数不会参与该数据集的评分。
+单选前请先取消其他数据集勾选项。`EVAL_LIMIT=10` 表示该数据集最多评测 10 条；删除或留空 `EVAL_LIMIT` 则恢复全量。`EVAL_MAX_TOKENS=2048` 表示被测模型单次响应最多生成 2048 个 token，留空则使用框架按模型和数据集推断的默认值。`JUDGE_MAX_TOKENS` 只控制裁判模型，两者互不影响。不需要 Judge 时，Judge 参数不会参与该数据集的评分。
 
 ### 5.3 多数据集示例
 
@@ -325,6 +330,37 @@ EVAL_BATCH_SIZE=
 EVAL_REPEATS=1
 EVAL_BATCH_SIZE=10
 ```
+
+#### tau2_bench 领域子集示例
+
+```text
+TEST_TYPE=eval
+EVAL_DATASET_TAU2_BENCH=true
+EVAL_SUBSET_LIST=airline,retail
+EVAL_LIMIT=10
+```
+
+`EVAL_SUBSET_LIST` 仅用于 `tau2_bench`，可选值为 `airline`、`retail`、`telecom`。不填写时按框架默认领域执行；填写后只加载指定领域。选择其他数据集并填写该参数会在预检阶段报错，避免参数被静默忽略。
+
+#### README 4.1 常用可选参数支持情况
+
+| 原生命令参数 | 当前 Jenkins 支持情况 | 对应 Jenkins 参数 |
+|---|---|---|
+| `--limit N` | 已支持 | `EVAL_LIMIT`，每个数据集最多 N 条，留空全量 |
+| `--repeats K` | 已支持 | `EVAL_REPEATS` |
+| `--eval_batch_size N` | 已支持 | `EVAL_BATCH_SIZE` |
+| `--temperature` | 已支持 | `EVAL_TEMPERATURE` |
+| `--top_p` | 暂未添加 | 当前不传，使用框架默认值 |
+| `--max_tokens` | 已支持 | `EVAL_MAX_TOKENS`，控制被测模型；`JUDGE_MAX_TOKENS` 独立控制 Judge |
+| `--thinking true/false` | 暂未添加 | 当前按框架默认逻辑 |
+| `--thinking-type <t>` | 暂未添加 | 当前按 provider/model 自动映射 |
+| `--provider_override NAME` | 暂未添加 | 当前不注入 `X-Provider-Override` |
+| `--subset_list airline,retail,telecom` | 已支持 | `EVAL_SUBSET_LIST`，仅用于 tau2_bench |
+| `--mmlu_pro_subset` | 暂未添加 | 当前不传 |
+| `--longbench_v2_subset` | 暂未添加 | 当前不传 |
+| `--live_code_bench_subset` | 暂未添加 | 当前不传 |
+
+此外，Judge 相关 `JUDGE_MODEL`、`JUDGE_BASE_URL`、`JUDGE_API_KEY`、`JUDGE_TEMPERATURE` 和 `JUDGE_MAX_TOKENS` 均已支持，供应商参数 `PROVIDER` 默认是 `AlayaToken`。
 
 ### 5.4 使用 Judge 的示例
 
@@ -434,17 +470,28 @@ results/eval/<provider>-<model>-<timestamp>/
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `CLIENT` | `AlayaToken` | 供应商/客户端名称，用于 perf 报告署名 |
-| `PERF_BUCKETS` | `32k,128k,512k` | 上下文档位，支持逗号或空格分隔 |
-| `PERF_CONCURRENCY` | `1` | 所有档位通用的并发数列表 |
-| `PERF_BUCKET_CONCURRENCY` | 空 | 按档位覆盖通用并发列表的 JSON 对象 |
-| `PERF_REQUESTS` | 空 | 每个“上下文档位 × 并发点”的通用请求数；留空按并发数使用框架默认映射 |
-| `PERF_BUCKET_REQUESTS` | 空 | 按上下文档位覆盖通用请求数的 JSON 对象 |
+| `PERF_BUCKETS` | `1k,9k,16k,32k,64k,128k,200k,512k` | 与原生 bench-all 一致的 8 个默认档位，不含 1m |
+| `PERF_CONCURRENCY` | `1,8,32,64,128` | 原生默认并发梯度，适用于未被分档覆盖的档位 |
+| `PERF_BUCKET_CONCURRENCY` | `{"64k":[1,8,32,64],"128k":[1,8,32],"200k":[1,8,16],"512k":[1,8],"1m":[1,8]}` | 原生分档并发上限，命中档位替换通用列表 |
+| `PERF_REQUESTS` | `auto` | 按原生并发请求数映射；填正整数则所有测试点统一覆盖 |
+| `PERF_BUCKET_REQUESTS` | `{}` | 按上下文档位覆盖通用请求数，默认不覆盖 |
+| `PERF_COOLDOWN` | `120` | 上下文档位之间的冷却秒数；0 表示不等待 |
 
 可选上下文档位：
 
 ```text
 1k 9k 16k 32k 64k 128k 200k 512k 1m
 ```
+
+默认执行计划与原生 `bench-all` 一致，共 32 个测试点：
+
+| 档位 | 默认并发点 |
+|---|---|
+| `1k`、`9k`、`16k`、`32k` | 1、8、32、64、128 |
+| `64k` | 1、8、32、64 |
+| `128k` | 1、8、32 |
+| `200k` | 1、8、16 |
+| `512k` | 1、8 |
 
 `PERF_BUCKET_CONCURRENCY` 的命中档位会**替换**通用并发列表，未命中的档位仍使用 `PERF_CONCURRENCY`。例如：
 
@@ -466,13 +513,15 @@ results/eval/<provider>-<model>-<timestamp>/
 }
 ```
 
-命中档位的请求数会覆盖 `PERF_REQUESTS`，并应用于该档位选中的所有并发点；未命中档位继续使用 `PERF_REQUESTS`。如果 `PERF_REQUESTS` 也为空，未命中档位按并发数使用框架默认映射。
+命中档位的请求数会覆盖 `PERF_REQUESTS`，并应用于该档位选中的所有并发点；未命中档位继续使用 `PERF_REQUESTS`。`PERF_REQUESTS=auto` 或留空时，未命中档位按并发数使用框架默认映射。
 
-`PERF_REQUESTS` 留空时，按并发数使用框架默认请求数：
+`PERF_REQUESTS=auto`（也兼容留空）时，按并发数使用框架默认请求数：
 
 | 并发数 | 1 | 4 | 8 | 16 | 32 | 64 | 128 | 其他 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | 请求数 | 20 | 40 | 60 | 80 | 120 | 200 | 400 | 100 |
+
+`PERF_COOLDOWN=120` 表示每次切换到新的上下文档位前等待 120 秒，同一档位的不同并发点之间不额外等待；设为 `0` 可关闭冷却。
 
 ### 6.2 小规模冒烟示例
 
@@ -483,6 +532,7 @@ PERF_BUCKETS=1k
 PERF_CONCURRENCY=1
 PERF_BUCKET_CONCURRENCY=
 PERF_REQUESTS=20
+PERF_COOLDOWN=0
 ```
 
 实际执行一个测试点：`1k × 并发1 × 20请求`。
@@ -494,7 +544,8 @@ TEST_TYPE=perf
 PERF_BUCKETS=16k,32k
 PERF_CONCURRENCY=1,8,32
 PERF_BUCKET_CONCURRENCY=
-PERF_REQUESTS=
+PERF_REQUESTS=auto
+PERF_COOLDOWN=0
 ```
 
 实际执行 6 个测试点：
@@ -509,8 +560,9 @@ TEST_TYPE=perf
 PERF_BUCKETS=32k,128k,512k
 PERF_CONCURRENCY=1
 PERF_BUCKET_CONCURRENCY={"32k":[128],"128k":[16],"512k":[8]}
-PERF_REQUESTS=
-PERF_BUCKET_REQUESTS=
+PERF_REQUESTS=auto
+PERF_BUCKET_REQUESTS={}
+PERF_COOLDOWN=120
 ```
 
 实际执行：
@@ -524,7 +576,7 @@ PERF_BUCKET_REQUESTS=
 如果需要分别指定三个档位的请求数，可改用：
 
 ```text
-PERF_REQUESTS=
+PERF_REQUESTS=auto
 PERF_BUCKET_REQUESTS={"32k":400,"128k":80,"512k":60}
 ```
 
